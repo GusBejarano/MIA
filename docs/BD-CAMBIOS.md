@@ -84,6 +84,24 @@ Registro cronológico, **de solo agregar** (nunca se edita una entrada pasada �
 
 ---
 
+## 2026-11-28 — Base de datos 1.0.0: primer volcado completo versionado (Sprint 0, S0-02)
+
+- **Qué:** extracción completa, de solo lectura, del esquema real de producción con `pg_dump` (instalado localmente vía PostgreSQL 17, sin Docker) a través del *session pooler* de Supabase (la conexión directa requiere IPv6, no disponible en esta red). Guardado en `supabase/migrations/20261128144052_bd_1_0_0_base.sql`.
+- **Nota de alcance:** a diferencia de las entradas anteriores de este archivo (acotadas al admin), esta captura es del esquema `public` **completo** — incluye tablas de la app pública (`users`, `benefits`, `events`, etc.), no solo las del panel admin.
+- **Resuelve R6 de DI-TECH-001** ("esquema no reproducible"): por primera vez queda un archivo versionado que reproduce, de punta a punta, los 6 objetos que antes solo vivían en el dashboard (`merchants`, `benefit_location_links`, `admin_tasks`, `admin_task_benefits`, `benefit_audit_log`, la vista `benefit_audit_status`), el modelo de NIT (2026-10-16) y el trigger de cobertura + llave foránea (2026-10-18).
+- **Diferencias encontradas frente a lo ya documentado** (nunca mencionadas antes en ningún README/doc/archivo `.sql`):
+  - `user_programs.prioridad` (`smallint`, `DEFAULT 1`, `CHECK IN (1,2,3)`) — tiene comentario propio en la base: "reemplaza `es_principal` en la UI de 'Mis conexiones'". `es_principal` sigue existiendo en la tabla (no se borró), aparentemente en desuso.
+  - `users.avatar` (`text`, `DEFAULT 'negro'`) — corresponde a la selección de avatar del perfil (`ProfileSheet.tsx`, ya inventariado en DI-TECH-001 como "Perfil... avatar", pero la columna en sí nunca había quedado registrada en ningún documento de esquema).
+- **Ajustes necesarios para que el archivo se pueda re-aplicar tal cual** (documentados también en el encabezado del propio archivo; ninguno cambia el comportamiento de producción):
+  1. `search_path` de sesión cambiado de `''` (lo que deja `pg_dump` por determinismo) a `'public'` — `normalize_city_list()` usa `'unaccent'::regdictionary` sin calificar esquema, y al crear las columnas generadas `STORED` que la usan, Postgres necesita resolverla de inmediato.
+  2. Los 12 `ALTER DEFAULT PRIVILEGES FOR ROLE "supabase_admin"` quedan comentados — el rol con el que se aplica la migración no tiene permiso para alterarlos, y cualquier proyecto Supabase nuevo ya trae su propio equivalente de fábrica.
+  3. Las 3 extensiones reales de la app (`btree_gist`, `pg_trgm`, `unaccent`, confirmadas por consulta directa como instaladas en el esquema `public`) se agregaron a mano al inicio del archivo — `pg_dump --schema=public` no emite `CREATE EXTENSION` aunque la extensión viva ahí. (Las demás extensiones del proyecto — `pgcrypto`, `pg_stat_statements`, `uuid-ossp`, `supabase_vault` — son de fábrica de Supabase, no hace falta recrearlas.)
+- **Defectos conocidos conservados tal cual** (fidelidad, no corrección — regla explícita del Sprint 0): `city_regions` sigue siendo la única tabla sin RLS habilitado (confirmado en el volcado: las otras 19 tienen `ENABLE ROW LEVEL SECURITY`, ninguna tiene `CREATE POLICY` — cero policies en todo el esquema, patrón ya documentado en `docs/ADMIN.md`).
+- **Verificado end-to-end:** aplicado contra `mia-dev` (proyecto nuevo, vacío) el mismo día — 0 errores. Conteo de objetos idéntico entre producción y `mia-dev` tras aplicar: 20 tablas, 1 vista, 1 vista materializada, 251 funciones, 7 triggers, 51 índices, 3 extensiones relevantes.
+- **Cómo revertir:** este archivo no modifica producción (es un volcado, no una migración que se corrió ahí) — no hay nada que revertir en producción. En `mia-dev`, revertir es `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` y volver a aplicar (o dejarlo vacío).
+
+---
+
 ## Estado de datos tras todos los cambios de arriba (verificado 2026-10-18, vía API de solo lectura)
 
 404 beneficios (384 `activo`, 20 `pendiente_revision`) · 392 comercios (todos con `merged_into` nulo, ninguna fusión ejecutada) · 50 sedes · 54 vínculos sede↔descuento · 9 auditorías · 2 usuarios admin · 2 tareas · 9 beneficios de tarea. De los 404 descuentos, solo 11 tienen sedes vinculadas (los recalculados arriba) — los otros 393 siguen con cobertura manual.

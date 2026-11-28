@@ -43,3 +43,6 @@ next-env.d.ts
 
 # estado interno de Claude Code (sesion/pid/timestamp local, no es parte del proyecto)
 .claude/scheduled_tasks.lock
+
+# cache local de la CLI de Supabase (npx supabase) - no es parte del proyecto
+supabase/.temp/
