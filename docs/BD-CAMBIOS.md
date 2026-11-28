@@ -102,6 +102,17 @@ Registro cronológico, **de solo agregar** (nunca se edita una entrada pasada �
 
 ---
 
+## 2026-11-28 — Sprint 0 (S0-04): catálogo real cargado en `mia-dev`
+
+- **Qué:** copia de solo lectura en producción, vía `pg_dump --data-only` tabla por tabla (respetando el orden de llaves foráneas) seguido de `psql` contra `mia-dev`: `programs`, `city_regions`, `app_settings`, `profile_learning_fields`, `merchants`, `benefits`, `benefit_locations`, `benefit_location_links`. **No se copiaron** `users`, `events`, `benefit_exposures`, `benefit_ratings`, `affinities`, `user_programs`, `user_cities`, `user_profile_learning_state`, `admin_users`, `admin_tasks`, `admin_task_benefits`, `benefit_audit_log` (regla explícita del sprint — nada de datos personales ni de administración en `mia-dev`).
+- **Mismo problema de `search_path` que en la migración base (ver entrada anterior), pero esta vez en la copia de *datos*, no de esquema:** `pg_dump --data-only` también incluye `SELECT pg_catalog.set_config('search_path', '', false)`, y las columnas generadas `city_list`/`category_list` de `benefits` (que usan `unaccent` sin calificar esquema) fallan al insertarse con ese `search_path` vacío. Se resolvió filtrando esa línea a `'public'` dentro del propio flujo (`pg_dump ... | sed "s/set_config('search_path', '', false)/set_config('search_path', 'public', false)/" | psql ...`) antes de cada copia de datos. Ningún cambio en producción — es un ajuste del proceso de copia, no del esquema ni los datos en sí.
+- **Nota aparte, no relacionada con lo anterior:** un primer intento de copiar `merchants` falló una sola vez con `invalid byte sequence for encoding "UTF8"` — se investigó a fondo y **no se encontró ningún dato realmente inválido** en producción (los 392 nombres de comercio son UTF-8 válido, confirmado carácter por carácter); el reintento inmediato copió los 392 sin problema. Se trató como un fallo transitorio de la conexión (pooler), no como un defecto de datos.
+- **Sincronización de la secuencia de NIT provisional:** tras copiar `merchants`, `merchant_provisional_nit_seq` se ajustó con `setval` al máximo NIT numérico ya usado (`9999999391`, igual que producción) — sin esto, crear un comercio nuevo en `mia-dev` sin NIT habría chocado con un NIT ya copiado.
+- **Verificado end-to-end:** conteo idéntico a producción en las 8 tablas (4/37/1/3/392/404/50/54) y en el desglose de activos por benefactor (Comfandi 48, Comfenalco 185 activo + 1 pendiente_revision, Coomeva 55 activo + 19 pendiente_revision, USB Cali 96) — coincidencia exacta, fila por fila.
+- **Cómo revertir:** no aplica a producción (solo lectura ahí). En `mia-dev`: `TRUNCATE` de las 8 tablas en orden inverso de FK, o `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` y volver a aplicar la migración base + esta carga.
+
+---
+
 ## Estado de datos tras todos los cambios de arriba (verificado 2026-10-18, vía API de solo lectura)
 
 404 beneficios (384 `activo`, 20 `pendiente_revision`) · 392 comercios (todos con `merged_into` nulo, ninguna fusión ejecutada) · 50 sedes · 54 vínculos sede↔descuento · 9 auditorías · 2 usuarios admin · 2 tareas · 9 beneficios de tarea. De los 404 descuentos, solo 11 tienen sedes vinculadas (los recalculados arriba) — los otros 393 siguen con cobertura manual.
