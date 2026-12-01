@@ -10,6 +10,9 @@ import { cookies } from "next/headers";
 export async function createAdminAuthServerClient() {
   const cookieStore = await cookies();
 
+  // TEMPORAL - diagnostico S0-05, quitar despues de confirmar el ambiente.
+  console.log("[diag-S0-05] SUPABASE_URL host:", process.env.SUPABASE_URL?.slice(8, 28));
+
   return createServerClient(
     process.env.SUPABASE_URL!,
     process.env.SUPABASE_PUBLISHABLE_KEY!,
