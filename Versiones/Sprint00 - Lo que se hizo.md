@@ -31,8 +31,12 @@
 
 ## Pendiente para cerrar el sprint
 
-1. Confirmar configuración de Auth en el dashboard de `mia-dev` (S0-03).
-2. Conectar Netlify `dev` → `mia-dev` (S0-05) y correr pruebas de humo (S0-06).
-3. Escribir `docs/AMBIENTES.md` (S0-07).
-4. Decidir sobre el tag `app-v2.5.0` (S0-01, pendiente de autorización).
-5. Entregable final `DI-DEL-001` con la estructura pedida en el prompt original del sprint (qué se hizo, diferencias encontradas, defectos conservados, riesgos pendientes).
+1. ~~Confirmar configuración de Auth en el dashboard de `mia-dev` (S0-03)~~ — hecho 2026-11-30 (signups abiertos apagado, Email y TOTP activos, igual que producción).
+2. ~~Conectar Netlify `dev` → `mia-dev` (S0-05)~~ — hecho 2026-11-30. 6 variables configuradas por contexto (Branch deploys + Preview Server & Agent Runners con valores de mia-dev), subdominio `dev.descuentosinteligentes.com` creado, deploy verificado sirviendo mia-dev (login confirmado con cuenta de prueba + log de diagnóstico mostrando el host correcto).
+3. S0-06 (pruebas de humo) — en curso: registro, Mis Beneficios, detalle de tarjeta y chat probados OK en dev. Login admin con 2FA pendiente de probar. Falta confirmar que los datos de la prueba quedaron en mia-dev y que no apareció nada nuevo en producción.
+4. Escribir `docs/AMBIENTES.md` (S0-07) — pendiente, incluye el swap de `.env.local` → mia-dev con `.env.prod-readonly.local` (aprobado por el CEO).
+5. Entregable final `DI-DEL-001` — pendiente.
+
+### Hallazgo nuevo (no es de Sprint 0, es un bug ya existente en producción)
+
+Durante S0-06 se encontró que el mensaje de "compartir ubicación" en el chat de MIA se repite en loop (se responde sí o no y vuelve a preguntar), bloqueando poder escribir libremente en el chat. **Confirmado que pasa igual en producción** (probado por el CEO el 2026-11-30) — no es algo que haya roto la configuración de dev, es un defecto preexistente. Queda para investigar y resolver en un sprint futuro (no en el alcance de Sprint 0, que es solo de infraestructura). Sospecha a revisar primero: el estado de la sesión del chat (`stage`) parece reiniciarse a `location_permission` cada vez que se remonta el componente de chat (ej. al cerrar/reabrir el panel), sin volver a consultar `locationPermissionGranted` ya guardado en Supabase — ver `src/components/mia/ChatPanel.tsx` y `src/lib/mia/onboarding.ts` (método `start`).
