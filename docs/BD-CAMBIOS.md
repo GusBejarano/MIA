@@ -4,6 +4,8 @@ Registro cronológico, **de solo agregar** (nunca se edita una entrada pasada �
 
 **Alcance:** cambios de base de datos relevantes para el admin, desde su Fase 3 (v2.0, sedes geolocalizadas) en adelante. Los cambios de la app pública anteriores a eso (esquema base, cobertura geográfica 1.5.0, etc.) ya están documentados en el README (`## Crecimiento del catálogo`, `## Esquema de Supabase`) y en sus propios archivos `supabase/*.sql` — no se duplican aquí.
 
+**Regla desde BD 1.0.0 (Sprint 0, 2026-11-28 en adelante):** ya no hay cambios de esquema ejecutados "a mano" sin dejar archivo. Todo cambio futuro va primero como un archivo nuevo en `supabase/migrations/`, se aplica primero en `mia-dev` (nunca directo en producción) y se documenta aquí con una entrada nueva — el ambiente `mia-dev` y el ciclo de aprobación dev → producción están descritos en `docs/AMBIENTES.md`. Las entradas de este archivo anteriores a esa fecha siguen siendo válidas como registro histórico (cuando sí se hicieron cambios directos en el dashboard, antes de que existiera esta regla).
+
 ---
 
 ## 2026-07-30 — `delivery_mode` / `coverage_confidence` / `benefit_locations` (v2.0)
