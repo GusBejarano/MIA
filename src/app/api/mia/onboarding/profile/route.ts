@@ -3,6 +3,8 @@ import {
   getUserConnections,
   getUserCities,
   getUserProfileDetails,
+  getCurrentPolicyVersion,
+  hasAcceptedPolicyVersion,
 } from "@/lib/mia/store";
 import { getProgramNamesByIds } from "@/lib/mia/discovery";
 import { getUserMaturityLevel } from "@/lib/mia/maturity";
@@ -11,8 +13,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 // Todo lo que necesita el home nuevo para hidratarse: conexiones (con
 // nombre de benefactor ya resuelto), ciudades de interes, datos de "Mi
-// perfil" y nivel de madurez - una sola llamada al abrir la app en vez de
-// varias sueltas.
+// perfil", nivel de madurez y si falta aceptar una version nueva de la
+// politica de datos (S1-A1, MiaHome.tsx la usa para mostrar el gate a
+// quien regresa en este dispositivo sin pasar por la pantalla de
+// bienvenida) - una sola llamada al abrir la app en vez de varias sueltas.
 export async function GET(req: NextRequest) {
   const userId = req.nextUrl.searchParams.get("userId");
   if (!userId || !UUID_RE.test(userId)) {
@@ -20,12 +24,14 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const [connections, cities, profile, maturityLevel] = await Promise.all([
+    const [connections, cities, profile, maturityLevel, policyVersion] = await Promise.all([
       getUserConnections(userId),
       getUserCities(userId),
       getUserProfileDetails(userId),
       getUserMaturityLevel(userId),
+      getCurrentPolicyVersion(),
     ]);
+    const policyAccepted = await hasAcceptedPolicyVersion(userId, policyVersion);
 
     const programNames = await getProgramNamesByIds(connections.map((c) => c.programId));
     const connectionsWithNames = connections.map((c) => ({
@@ -38,6 +44,8 @@ export async function GET(req: NextRequest) {
       cities,
       profile,
       maturityLevel,
+      policyVersion,
+      policyAccepted,
     });
   } catch (err) {
     console.error("Error en /api/mia/onboarding/profile:", err);

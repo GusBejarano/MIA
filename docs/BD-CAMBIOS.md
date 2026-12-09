@@ -115,6 +115,23 @@ Registro cronológico, **de solo agregar** (nunca se edita una entrada pasada �
 
 ---
 
+## 2026-12-09 — Base de datos 1.1.0: Sprint 1, Entrega 1.1 "Estabilizar y base" (S1-A7)
+
+- **Qué:** migración consolidada única, cubre todos los cambios de BD de la Entrega 1.1:
+  - `policy_acceptances` (nueva, insert-only) y `ai_failures` (nueva) — ambas con RLS activo sin policies, mismo patrón que toda tabla nueva desde BD 1.0.0.
+  - Seeds en `app_settings`: `policy_version='1.0'`, `mia_query_limit='10'`, `mia_query_cooldown_hours='2'`.
+  - `users.mia_query_count_in_window` (`integer`, `DEFAULT 0`) y `users.mia_query_last_at` (`timestamptz`, nullable) — soportan el límite de 10 consultas / 2h de enfriamiento por usuario.
+  - `benefits.benefit_type` (`text`, `NOT NULL`, `DEFAULT 'por_clasificar'`) + `CHECK` con 8 valores (`descuento_porcentual`, `descuento_monto_fijo`, `dos_por_uno`, `producto_gratis`, `envio_gratis`, `acceso_exclusivo`, `otro`, `por_clasificar`). Backfill de los 404 beneficios existentes por regex de porcentaje sobre `conditions` (mismo criterio que `extractMaxDiscountPercent`): 381 `descuento_porcentual`, 23 `por_clasificar`. Solo `descuento_porcentual` es seleccionable desde el admin hoy — los otros 6 nombres están propuestos en `DI-DEL-002` pero sin confirmación de producto, por eso no aparecen en ninguna interfaz todavía.
+  - `events_event_type_check` ampliado con 5 valores nuevos: `registro_iniciado`, `registro_completo`, `consulta_mia`, `limite_mia_alcanzado`, `busqueda_sin_resultado` (analítica de funnel, S1-A5).
+  - `get_category_coverage` y `search_benefits_by_title_similarity` (funciones `SECURITY DEFINER`) — se les agregó `and (b.valid_until is null or b.valid_until >= current_date)` para que un beneficio vencido deje de contarse/aparecer en búsqueda por título.
+  - Vista materializada `benefactor_city_coverage` — recreada (no admite `ALTER` de cuerpo) con el mismo filtro de vencidos agregado al `WHERE`; se recrearon también su índice único y sus 3 `GRANT`, y se ejecutó `REFRESH` al final.
+- **Archivo:** `supabase/migrations/20261209120000_bd_1_1_0_sprint1_estabilizar.sql` (versionado).
+- **Limitación conocida, documentada en el propio archivo:** `benefactor_city_coverage` solo se refresca por trigger cuando se inserta/actualiza/borra una fila de `benefits` o `city_regions` — no por el simple paso del tiempo. Un beneficio puede vencer sin que nadie edite su fila, y hasta que eso pase los contadores agregados que dependen de esta vista (`get_benefactor_coverage`, `get_city_coverage`) pueden seguir contándolo un rato. Los listados reales que ve el usuario (`discovery.ts`, `businessSearch.ts`) no dependen de esta vista y ya filtran vencidos directamente contra `benefits` — no están afectados por esta limitación.
+- **Verificado end-to-end en `mia-dev`:** 0 errores al aplicar. `benefit_type` quedó en 381/23 (porcentual/por_clasificar) sobre los 404 beneficios existentes. Seeds de `app_settings` confirmados (`policy_version=1.0`, `mia_query_limit=10`, `mia_query_cooldown_hours=2`). `benefactor_city_coverage` con 52 filas tras el `REFRESH`.
+- **Cómo revertir:** no recomendable una vez haya datos reales de `policy_acceptances`/`ai_failures`/consultas registradas. Si hiciera falta antes de eso: recrear `benefactor_city_coverage` sin el filtro de vencidos (ver definición en BD 1.0.0), `CREATE OR REPLACE` las 2 funciones sin el filtro, revertir el `CHECK` de `events` a la lista de BD 1.0.0, `ALTER TABLE benefits DROP COLUMN benefit_type` (perdería la clasificación ya hecha), `ALTER TABLE users DROP COLUMN mia_query_count_in_window, DROP COLUMN mia_query_last_at`, `DELETE FROM app_settings WHERE key IN (...)`, `DROP TABLE policy_acceptances`, `DROP TABLE ai_failures`.
+
+---
+
 ## Estado de datos tras todos los cambios de arriba (verificado 2026-10-18, vía API de solo lectura)
 
 404 beneficios (384 `activo`, 20 `pendiente_revision`) · 392 comercios (todos con `merged_into` nulo, ninguna fusión ejecutada) · 50 sedes · 54 vínculos sede↔descuento · 9 auditorías · 2 usuarios admin · 2 tareas · 9 beneficios de tarea. De los 404 descuentos, solo 11 tienen sedes vinculadas (los recalculados arriba) — los otros 393 siguen con cobertura manual.

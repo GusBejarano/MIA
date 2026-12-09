@@ -1,5 +1,6 @@
 import { supabase } from "./supabaseClient";
 import { findBenefitIdsByConditionsMention } from "./tasks/findBusinessInConditions";
+import { notExpiredFilter } from "./discovery";
 
 export type BusinessSearchMatch = {
   id: string;
@@ -53,7 +54,8 @@ async function searchByConditionsMention(query: string): Promise<BusinessSearchM
   const { data, error } = await supabase
     .from("benefits")
     .select("id, title, conditions, city, source_program_id, image_url")
-    .eq("status", "activo");
+    .eq("status", "activo")
+    .or(notExpiredFilter());
   if (error) {
     throw new Error(`No se pudieron consultar los beneficios activos: ${error.message}`);
   }

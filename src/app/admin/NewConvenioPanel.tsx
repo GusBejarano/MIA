@@ -32,6 +32,8 @@ type DraftForm = {
   deliveryMode: "" | "online" | "presencial" | "online_y_presencial";
   validFrom: string;
   validUntil: string;
+  /** S1-A6: "Sin vencimiento" explicito - sin esto, validUntil vacio podia significar "no lo llene" en vez de una decision real de que nunca vence. */
+  noExpiration: boolean;
   conditions: string;
   accessType: string;
   redemptionInstructions: string;
@@ -39,6 +41,12 @@ type DraftForm = {
   companyUrl: string;
   socialMediaUrl: string;
 };
+
+// Unico tipo de beneficio que se puede crear por ahora (S1-A6) - los
+// otros 6 de la propuesta de DI-DEL-002 quedan definidos en el modelo
+// (benefits.benefit_type, ver migracion BD 1.1.0) pero sin nombre
+// confirmado por producto todavia, por eso esta pantalla no los lista.
+const BENEFIT_TYPE = "descuento_porcentual";
 
 function emptyDraft(title: string, template: ConvenioTemplate | null): DraftForm {
   return {
@@ -49,6 +57,7 @@ function emptyDraft(title: string, template: ConvenioTemplate | null): DraftForm
     deliveryMode: "",
     validFrom: "",
     validUntil: "",
+    noExpiration: false,
     conditions: "",
     accessType: "",
     redemptionInstructions: "",
@@ -250,10 +259,11 @@ export default function NewConvenioPanel({
         status: form.status,
         deliveryMode: form.deliveryMode || null,
         validFrom: form.validFrom || null,
-        validUntil: form.validUntil || null,
+        validUntil: form.noExpiration ? null : form.validUntil || null,
         conditions: form.conditions || null,
         accessType: form.accessType || null,
         redemptionInstructions: form.redemptionInstructions || null,
+        benefitType: BENEFIT_TYPE,
         imageUrl: form.imageUrl || null,
         companyUrl: form.companyUrl || null,
         socialMediaUrl: form.socialMediaUrl || null,
@@ -276,7 +286,14 @@ export default function NewConvenioPanel({
     return [...map.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
   }, [sedesPreview]);
 
-  const canSave = Boolean(form && form.title.trim() && form.category.trim() && form.originalSourceUrl.trim());
+  const canSave = Boolean(
+    form &&
+      form.title.trim() &&
+      form.category.trim() &&
+      form.originalSourceUrl.trim() &&
+      form.redemptionInstructions.trim() &&
+      (form.noExpiration || form.validUntil.trim())
+  );
 
   return (
     <div className="fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-zinc-200 bg-white shadow-xl sm:w-[26rem]">
@@ -453,10 +470,38 @@ export default function NewConvenioPanel({
                 {field("Vigente desde", form.validFrom, (v) => setForm({ ...form, validFrom: v }), {
                   type: "date",
                 })}
-                {field("Vigente hasta", form.validUntil, (v) => setForm({ ...form, validUntil: v }), {
-                  type: "date",
-                })}
+                <label className="block">
+                  <span className="mb-1 block font-semibold text-zinc-500">Vigente hasta</span>
+                  <input
+                    type="date"
+                    value={form.validUntil}
+                    disabled={form.noExpiration}
+                    onChange={(e) => setForm({ ...form, validUntil: e.target.value })}
+                    className="w-full rounded-lg border border-zinc-300 px-2 py-1.5 text-sm disabled:bg-zinc-100 disabled:text-zinc-400"
+                  />
+                </label>
               </div>
+              <label className="flex items-center gap-2 text-zinc-600">
+                <input
+                  type="checkbox"
+                  checked={form.noExpiration}
+                  onChange={(e) =>
+                    setForm({ ...form, noExpiration: e.target.checked, validUntil: e.target.checked ? "" : form.validUntil })
+                  }
+                  className="h-4 w-4"
+                />
+                Sin vencimiento
+              </label>
+              {!form.noExpiration && !form.validUntil.trim() && (
+                <p className="text-red-600">Define una fecha de vencimiento o marca &quot;Sin vencimiento&quot;.</p>
+              )}
+              <label className="block">
+                <span className="mb-1 block font-semibold text-zinc-500">Tipo de beneficio</span>
+                <p className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1.5 text-zinc-600">
+                  Descuento porcentual{" "}
+                  <span className="text-[10px] text-zinc-400">(más tipos próximamente)</span>
+                </p>
+              </label>
               {field("Condiciones", form.conditions, (v) => setForm({ ...form, conditions: v }), {
                 multiline: true,
               })}
@@ -466,6 +511,9 @@ export default function NewConvenioPanel({
                 form.redemptionInstructions,
                 (v) => setForm({ ...form, redemptionInstructions: v }),
                 { multiline: true }
+              )}
+              {!form.redemptionInstructions.trim() && (
+                <p className="text-red-600">&quot;Cómo disfrutarlo&quot; es obligatorio.</p>
               )}
               <label className="block">
                 <span className="mb-1 block font-semibold text-zinc-500">

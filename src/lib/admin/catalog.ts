@@ -752,6 +752,8 @@ export type NewConvenioInput = {
   imageUrl: string | null;
   companyUrl: string | null;
   socialMediaUrl: string | null;
+  /** S1-A6: hoy solo "descuento_porcentual" es seleccionable desde el admin. */
+  benefitType: string;
 };
 
 /** Crea el comercio (solo si es nuevo) y el descuento, en ese orden -
@@ -804,6 +806,7 @@ export async function createConvenio(input: NewConvenioInput): Promise<string> {
       redemption_instructions: input.redemptionInstructions,
       valid_from: input.validFrom,
       valid_until: input.validUntil,
+      benefit_type: input.benefitType,
       image_url: input.imageUrl,
       company_url: input.companyUrl,
       social_media_url: input.socialMediaUrl,
