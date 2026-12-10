@@ -7,7 +7,11 @@ import { approveProposal, correctAndApproveProposal, rejectProposal } from "@/li
 import { runBenefactorReview } from "@/lib/agent/reviewCycle";
 
 async function triggerBackgroundWorker(programId: string, triggeredBy: "programada" | "manual"): Promise<void> {
-  const baseUrl = process.env.URL ?? process.env.DEPLOY_URL;
+  // DEPLOY_PRIME_URL respeta el subdominio de branch (dev.descuentosinteligentes.com)
+  // y en produccion es igual a URL. `URL` por si sola SIEMPRE apunta al dominio de
+  // produccion sin importar el contexto, asi que no puede ir primero: en un branch
+  // deploy terminaria llamando a produccion (donde esta funcion no existe aun).
+  const baseUrl = process.env.DEPLOY_PRIME_URL ?? process.env.URL ?? process.env.DEPLOY_URL;
   if (!baseUrl) {
     // Sin entorno de Netlify (dev local, npm run dev) - corre en el mismo
     // proceso. En produccion/Netlify, esto siempre dispara la Background
@@ -15,11 +19,14 @@ async function triggerBackgroundWorker(programId: string, triggeredBy: "programa
     await runBenefactorReview(programId, triggeredBy);
     return;
   }
-  await fetch(`${baseUrl}/.netlify/functions/agent-review-worker`, {
+  const res = await fetch(`${baseUrl}/.netlify/functions/agent-review-worker`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ programId, triggeredBy }),
   });
+  if (!res.ok) {
+    throw new Error(`No se pudo disparar la revision (${baseUrl}): HTTP ${res.status}`);
+  }
 }
 
 export async function triggerManualReviewAction(programId: string): Promise<void> {

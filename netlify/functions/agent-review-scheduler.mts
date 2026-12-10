@@ -22,7 +22,9 @@ export default async () => {
     return elapsedMs >= thresholdMs;
   });
 
-  const baseUrl = process.env.URL ?? process.env.DEPLOY_URL;
+  // Ver nota en src/app/admin/vigilante/actions.ts: DEPLOY_PRIME_URL primero,
+  // porque URL sola siempre apunta a produccion sin importar el contexto.
+  const baseUrl = process.env.DEPLOY_PRIME_URL ?? process.env.URL ?? process.env.DEPLOY_URL;
   if (!baseUrl) {
     console.error("agent-review-scheduler: no hay URL de despliegue disponible para disparar el worker.");
     return new Response("sin URL de despliegue", { status: 500 });

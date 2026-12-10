@@ -151,7 +151,8 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
             <tr className="text-xs text-zinc-500">
               <th>Benefactor</th>
               <th>Tipo</th>
-              <th>URL/Etiqueta</th>
+              <th>URL</th>
+              <th>Etiqueta</th>
               <th>Pública</th>
               <th>Activa</th>
               <th />
@@ -162,7 +163,8 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
               <tr key={s.id} className="border-t border-zinc-100">
                 <td>{programs.find((p) => p.id === s.program_id)?.name ?? s.program_id}</td>
                 <td>{s.mechanism}</td>
-                <td>{s.url ?? s.label ?? "-"}</td>
+                <td>{s.url ?? "-"}</td>
+                <td>{s.label ?? "-"}</td>
                 <td>{s.mechanism === "documento_cargado" ? (s.is_public ? "Sí" : "No") : "—"}</td>
                 <td>{s.is_active ? "Sí" : "No"}</td>
                 <td>
@@ -184,11 +186,22 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
 
 function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRow[] }) {
   const [pending, startTransition] = useTransition();
+  const [error, setError] = useState<string | null>(null);
+
+  function runReview(programId: string) {
+    setError(null);
+    startTransition(() => {
+      triggerManualReviewAction(programId).catch((err) =>
+        setError(err instanceof Error ? err.message : "Error desconocido al disparar la revisión.")
+      );
+    });
+  }
 
   return (
     <div className="space-y-6 text-sm">
       <section className="space-y-2 rounded border border-zinc-200 p-3">
         <h3 className="font-semibold">Probar revisión</h3>
+        {error && <p className="rounded bg-red-50 p-2 text-xs text-red-700">{error}</p>}
         <div className="flex flex-wrap gap-2">
           {programs.map((p) => (
             <div key={p.id} className="flex items-center gap-2 rounded border border-zinc-200 p-2">
@@ -218,7 +231,7 @@ function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRo
               <button
                 disabled={pending}
                 className="rounded bg-zinc-900 px-2 py-1 text-xs text-white disabled:opacity-50"
-                onClick={() => startTransition(() => triggerManualReviewAction(p.id))}
+                onClick={() => runReview(p.id)}
               >
                 Probar revisión
               </button>
