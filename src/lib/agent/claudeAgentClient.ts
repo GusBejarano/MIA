@@ -1,0 +1,189 @@
+import Anthropic from "@anthropic-ai/sdk";
+import type { BenefactorProfileData, ExtractedBenefit } from "./types";
+
+// Mismo ANTHROPIC_API_KEY que src/lib/mia/claudeClient.ts en desarrollo (llave
+// "mia-dev"). En produccion, el agente vigilante debe usar una llave nueva y
+// separada llamada "mia-catalogo" (nunca la de produccion de MIA) - ver
+// PAUSA 2 en docs/DI-TECH-002-agente-vigilante.md. Esa llave todavia no
+// existe; este modulo no se despliega a produccion hasta tenerla.
+const apiKey = process.env.ANTHROPIC_API_KEY;
+if (!apiKey) {
+  throw new Error("Falta ANTHROPIC_API_KEY para el agente vigilante.");
+}
+
+const client = new Anthropic({ apiKey });
+
+const EXTRACTION_MODEL = process.env.AGENT_MODEL_EXTRACTION ?? "claude-haiku-5-5";
+const VALIDATION_MODEL = process.env.AGENT_MODEL_VALIDATION ?? "claude-sonnet-5-5";
+
+// Precios por millon de tokens (DI-TECH-002 v2 seccion 7) - para estimar costo por corrida.
+export const PRICING_USD_PER_MTOK = {
+  [EXTRACTION_MODEL]: { input: 0.1, output: 0.5 },
+  [VALIDATION_MODEL]: { input: 2.0, output: 10.0 },
+} as const;
+
+function estimateCost(model: string, inputTokens: number, outputTokens: number): number {
+  const pricing = PRICING_USD_PER_MTOK[model as keyof typeof PRICING_USD_PER_MTOK];
+  if (!pricing) return 0;
+  return (inputTokens / 1_000_000) * pricing.input + (outputTokens / 1_000_000) * pricing.output;
+}
+
+function parseJsonArray(text: string): unknown[] {
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?/i, "")
+    .replace(/```$/, "")
+    .trim();
+  const parsed = JSON.parse(cleaned);
+  if (!Array.isArray(parsed)) throw new Error("La respuesta no es un arreglo JSON.");
+  return parsed;
+}
+
+function buildProfileContext(profile: BenefactorProfileData): string {
+  const parts: string[] = [];
+  if (profile.extraction_notes) {
+    parts.push(`Notas aprendidas de este benefactor:\n${profile.extraction_notes}`);
+  }
+  if (profile.correction_examples.length > 0) {
+    const examples = profile.correction_examples
+      .map((c) => `- Campo "${c.campo}": antes se leia "${c.antes}", el valor correcto es "${c.despues}"`)
+      .join("\n");
+    parts.push(`Correcciones humanas recientes sobre este benefactor:\n${examples}`);
+  }
+  return parts.length > 0 ? parts.join("\n\n") : "Sin notas previas - primera extraccion de este benefactor.";
+}
+
+const EXTRACTION_INSTRUCTIONS = `Eres un asistente que extrae beneficios (descuentos/convenios) de la fuente de un benefactor para el catalogo de MIA (Descuentos Inteligentes).
+
+Devuelve SOLO un arreglo JSON (sin texto antes ni despues, sin bloque de markdown) con un objeto por cada beneficio real que encuentres en el contenido. Cada objeto debe tener exactamente estos campos:
+{
+  "title": string,
+  "merchantName": string,
+  "categoryText": string | null,
+  "conditions": string | null,
+  "validUntil": "YYYY-MM-DD" | null,
+  "address": string | null,
+  "city": string | null,
+  "merchantImageUrl": string | null
+}
+
+Reglas:
+- "categoryText" es la categoria tal cual la escribe el benefactor en la fuente (no inventes una, no la traduzcas).
+- "validUntil" solo si la fuente da una fecha explicita de vencimiento; si no, null.
+- Si el contenido no tiene ningun beneficio real (pagina de error, menu de navegacion, etc.), devuelve [].
+- No inventes datos que no esten en el contenido.`;
+
+export async function extractBenefits(input: {
+  cleanedText: string | null;
+  documentBytes: Buffer | null;
+  profile: BenefactorProfileData;
+}): Promise<{ benefits: ExtractedBenefit[]; inputTokens: number; outputTokens: number; costUsd: number }> {
+  const profileContext = buildProfileContext(input.profile);
+
+  const content: Anthropic.MessageParam["content"] = input.documentBytes
+    ? [
+        {
+          type: "document",
+          source: {
+            type: "base64",
+            media_type: "application/pdf",
+            data: input.documentBytes.toString("base64"),
+          },
+        },
+        { type: "text", text: `${profileContext}\n\n${EXTRACTION_INSTRUCTIONS}` },
+      ]
+    : [
+        {
+          type: "text",
+          text: `${profileContext}\n\nContenido de la fuente:\n${input.cleanedText ?? ""}\n\n${EXTRACTION_INSTRUCTIONS}`,
+        },
+      ];
+
+  const response = await client.messages.create({
+    model: EXTRACTION_MODEL,
+    max_tokens: 8000,
+    messages: [{ role: "user", content }],
+  });
+
+  const textBlock = response.content.find((b) => b.type === "text");
+  const rawText = textBlock && "text" in textBlock ? textBlock.text : "[]";
+
+  let benefits: ExtractedBenefit[] = [];
+  try {
+    benefits = parseJsonArray(rawText) as ExtractedBenefit[];
+  } catch {
+    // Respuesta no parseable como JSON - se trata como "sin beneficios extraidos"
+    // para esta fuente en esta corrida, nunca se inventa contenido ni se tumba la corrida.
+    benefits = [];
+  }
+
+  const inputTokens = response.usage.input_tokens;
+  const outputTokens = response.usage.output_tokens;
+  return { benefits, inputTokens, outputTokens, costUsd: estimateCost(EXTRACTION_MODEL, inputTokens, outputTokens) };
+}
+
+/** Segunda pasada (Sonnet 5.5) solo para candidatos de confianza "bajo" - DI-TECH-002 v2 seccion 4, paso 6. */
+export async function secondOpinionOnLowConfidence(input: {
+  candidate: ExtractedBenefit;
+  reasonForLowConfidence: string;
+  contextText: string;
+}): Promise<{ confidence: "alto" | "medio" | "bajo"; reason: string; inputTokens: number; outputTokens: number; costUsd: number }> {
+  const prompt = `Un primer modelo extrajo este beneficio con confianza BAJA de la fuente de un benefactor. Revisa con mas cuidado y da tu propio veredicto.
+
+Beneficio candidato:
+${JSON.stringify(input.candidate, null, 2)}
+
+Motivo de la confianza baja: ${input.reasonForLowConfidence}
+
+Contexto original de la fuente (puede estar recortado):
+${input.contextText.slice(0, 6000)}
+
+Responde SOLO con un objeto JSON (sin texto adicional): {"confidence": "alto"|"medio"|"bajo", "reason": "explicacion breve en español"}`;
+
+  const response = await client.messages.create({
+    model: VALIDATION_MODEL,
+    max_tokens: 500,
+    messages: [{ role: "user", content: prompt }],
+  });
+
+  const textBlock = response.content.find((b) => b.type === "text");
+  const rawText = textBlock && "text" in textBlock ? textBlock.text : "{}";
+
+  let result: { confidence: "alto" | "medio" | "bajo"; reason: string };
+  try {
+    const cleaned = rawText.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+    result = JSON.parse(cleaned);
+  } catch {
+    result = { confidence: "bajo", reason: "No se pudo interpretar la segunda opinion - se mantiene confianza baja." };
+  }
+
+  const inputTokens = response.usage.input_tokens;
+  const outputTokens = response.usage.output_tokens;
+  return { ...result, inputTokens, outputTokens, costUsd: estimateCost(VALIDATION_MODEL, inputTokens, outputTokens) };
+}
+
+/** Resume el perfil del benefactor incorporando correcciones nuevas (Sonnet 5.5, llamada poco frecuente). */
+export async function resummarizeProfile(input: {
+  currentNotes: string;
+  newCorrections: { campo: string; antes: string; despues: string }[];
+}): Promise<{ notes: string; costUsd: number }> {
+  const prompt = `Notas actuales sobre como este benefactor presenta su informacion (maximo 2000 caracteres):
+${input.currentNotes || "(sin notas todavia)"}
+
+Correcciones humanas nuevas desde la ultima vez:
+${input.newCorrections.map((c) => `- ${c.campo}: "${c.antes}" -> "${c.despues}"`).join("\n")}
+
+Reescribe las notas completas (no las agregues como lista aparte) incorporando lo aprendido, en prosa breve, en español, maximo 2000 caracteres. Responde SOLO con el texto de las notas, sin comillas ni JSON.`;
+
+  const response = await client.messages.create({
+    model: VALIDATION_MODEL,
+    max_tokens: 1000,
+    messages: [{ role: "user", content: prompt }],
+  });
+
+  const textBlock = response.content.find((b) => b.type === "text");
+  const notes = (textBlock && "text" in textBlock ? textBlock.text : input.currentNotes).slice(0, 2000);
+  const inputTokens = response.usage.input_tokens;
+  const outputTokens = response.usage.output_tokens;
+  return { notes, costUsd: estimateCost(VALIDATION_MODEL, inputTokens, outputTokens) };
+}

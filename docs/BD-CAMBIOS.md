@@ -133,6 +133,29 @@ Registro cronológico, **de solo agregar** (nunca se edita una entrada pasada �
 
 ---
 
+## 2026-12-09 — Base de datos 1.2.0: Sprint 1, Entrega 1.2 "Agente vigilante" (Fase 2, tras DI-TECH-002 v2)
+
+- **Qué:** migración consolidada única, cubre todos los cambios de BD de la Entrega 1.2 (diseño completo en `docs/DI-TECH-002-agente-vigilante.md`):
+  - `benefactor_sources` (nueva): fuentes del benefactor (`pagina_publica`/`documento_cargado`), `is_public` para controlar si un documento cargado expone el botón "Ver condiciones oficiales".
+  - `programs.review_frequency` (`semanal`/`mensual`, default `semanal`), `review_active` (`boolean`, default `true`), `last_reviewed_at`.
+  - `benefactor_source_snapshots` (nueva): copia + hash de cada lectura de una fuente, con `fetch_error` para lecturas fallidas.
+  - `benefits.source_identity_key` (único junto con `source_program_id`), `verified_at`, `consecutive_absences` (`default 0`), `last_confirmed_source_id`.
+  - `mia_categories` (nueva, vocabulario controlado) — **16 categorías aprobadas por el CEO**, sembradas con `sort_order` (1-15, "Otros"=999 para que siempre aparezca al final).
+  - `category_equivalences` (nueva, única por `program_id` + texto normalizado) — sembrada desde los textos reales que ya existen en `benefits.category_list` hoy: **41 filas** generadas automáticamente, ninguna a mano.
+  - `merchants.mia_category_id`, `merchants.image_url`, `merchants.mia_category_set_by`/`mia_category_set_at` (para la reclasificación manual desde `/admin`, con registro de quién y cuándo).
+  - `agent_runs` (nueva): historial de ejecuciones del agente, con `status` incluyendo `detenida_por_costo` y `detenida_por_tiempo`.
+  - `benefactor_profile` (nueva): perfil aprendido por benefactor (`jsonb`, con los límites de tamaño descritos en DI-TECH-002 v2 §2.9).
+  - `agent_proposals` (nueva): propuestas pendientes de revisión humana — lo único que el agente escribe directo.
+  - Se confirmó que **no hizo falta tocar `benefits.status`**: `'inactivo'` ya estaba en el `CHECK` desde BD 1.0.0, y tanto MIA (`businessSearch.ts`, `discovery.ts`) como el admin ya lo excluyen correctamente en todo filtro beneficiario-facing — verificado por lectura directa del código, no se asumió.
+- **Backfill de `merchants.mia_category_id` (regla aprobada):** cada comercio toma la categoría MIA de sus beneficios vía `category_equivalences`; si todos sus beneficios coinciden en una sola categoría se asigna esa, si no hay ninguna equivalencia o apuntan a categorías distintas cae en "Otros". Resultado real en `mia-dev`: 386 comercios asignados por coincidencia directa + 6 por ambigüedad a "Otros" en el primer paso, **83 comercios en "Otros" en total** tras el fallback final (0 quedaron sin categoría). Distribución completa: Moda 54, Gastronomía 45, Educación 41, Deporte y actividad física 32, Belleza y bienestar 23, Entretenimiento 22, Salud 21, Hogar 20, Mascotas 17, Supermercados 11, Autos y motos 9, Tecnología 7, Viajes y turismo 4, Servicios empresariales 2, Infantil 1, **Otros 83**.
+- **Archivo:** `supabase/migrations/20261209180000_bd_1_2_0_sprint1_agente_vigilante.sql` (versionado).
+- **Error durante la aplicación, corregido antes de confirmar:** la primera corrida falló en el backfill (`DISTINCT is not implemented for window functions` — Postgres no admite `COUNT(DISTINCT ...) OVER (...)`). Se corrigió a `COUNT(*) OVER (PARTITION BY merchant_id)` sobre el resultado ya agrupado por `(merchant_id, mia_category_id)` — equivalente correcto, ya que cada fila agrupada es una categoría distinta por comercio. Todo lo anterior a esa línea ya había aplicado limpio (es idempotente: `IF NOT EXISTS`/`ON CONFLICT DO NOTHING` en cada paso), así que se volvió a correr el archivo completo sin efectos secundarios.
+- **Verificado end-to-end en `mia-dev`:** 0 errores tras la corrección. 16 categorías, 41 equivalencias, 0 comercios sin `mia_category_id` (392/392 asignados).
+- **No aplicada en producción** — pendiente de PAUSA 3 (cierre de Entrega 1.2) y aprobación explícita del fundador.
+- **Cómo revertir (solo aplicable en `mia-dev`, nada de esto llegó a producción):** `DROP TABLE agent_proposals, benefactor_profile, agent_runs, category_equivalences, mia_categories, benefactor_source_snapshots, benefactor_sources CASCADE`, `ALTER TABLE merchants DROP COLUMN mia_category_id, DROP COLUMN image_url, DROP COLUMN mia_category_set_by, DROP COLUMN mia_category_set_at`, `ALTER TABLE benefits DROP COLUMN source_identity_key, DROP COLUMN verified_at, DROP COLUMN consecutive_absences, DROP COLUMN last_confirmed_source_id`, `ALTER TABLE programs DROP COLUMN review_frequency, DROP COLUMN review_active, DROP COLUMN last_reviewed_at`.
+
+---
+
 ## Estado de datos tras todos los cambios de arriba (verificado 2026-10-18, vía API de solo lectura)
 
 404 beneficios (384 `activo`, 20 `pendiente_revision`) · 392 comercios (todos con `merged_into` nulo, ninguna fusión ejecutada) · 50 sedes · 54 vínculos sede↔descuento · 9 auditorías · 2 usuarios admin · 2 tareas · 9 beneficios de tarea. De los 404 descuentos, solo 11 tienen sedes vinculadas (los recalculados arriba) — los otros 393 siguen con cobertura manual.

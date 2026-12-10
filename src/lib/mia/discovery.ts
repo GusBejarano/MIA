@@ -428,6 +428,12 @@ export type BenefitDetail = {
   sourceProgramId: string;
   /** Como reclamar/usar el beneficio (ej. "presenta tu carne", "codigo X en la web") - null en beneficios/benefactores que todavia no tienen este dato capturado. */
   redemptionInstructions: string | null;
+  /** Categoria MIA del comercio (vocabulario controlado, BD 1.2.0) - null si el comercio aun no tiene una asignada. */
+  miaCategory: string | null;
+  /** Fecha de ultima verificacion contra la fuente del benefactor (agente vigilante, BD 1.2.0) - null si nunca se verifico con el agente. */
+  verifiedAt: string | null;
+  /** Enlace para "Ver condiciones oficiales" - null si el beneficio no tiene fuente trazable o la fuente es un documento privado (BD 1.2.0). */
+  officialConditionsUrl: string | null;
 };
 
 const MONTHS_ES = [
@@ -444,7 +450,7 @@ export async function getBenefitDetail(benefitId: string): Promise<BenefitDetail
   const { data, error } = await supabase
     .from("benefits")
     .select(
-      "id, title, category, conditions, valid_until, image_url, company_url, social_media_url, how_to_get_there, address, source_program_id, redemption_instructions"
+      "id, title, category, conditions, valid_until, image_url, company_url, social_media_url, how_to_get_there, address, source_program_id, redemption_instructions, verified_at, original_source_url, merchant_id, merchants(image_url, mia_categories(name))"
     )
     .eq("id", benefitId)
     .eq("status", "activo")
@@ -463,12 +469,21 @@ export async function getBenefitDetail(benefitId: string): Promise<BenefitDetail
     details.push({ label: "Direccion", value: data.address as string });
   }
 
+  // merchants viene como objeto o arreglo de 1 segun el tipado inferido del
+  // join - se normaliza aqui para no propagar esa ambiguedad al resto de la app.
+  const merchant = Array.isArray(data.merchants) ? data.merchants[0] : data.merchants;
+  const merchantPhoto = (merchant as { image_url?: string } | null)?.image_url ?? null;
+  const miaCategoryRaw = (merchant as { mia_categories?: { name: string } | { name: string }[] } | null)?.mia_categories;
+  const miaCategory = Array.isArray(miaCategoryRaw) ? miaCategoryRaw[0]?.name ?? null : miaCategoryRaw?.name ?? null;
+
   return {
     id: data.id as string,
     title: data.title as string,
     tag: (data.category as string).split(",")[0]?.trim() ?? "",
     description: (data.conditions as string) ?? "",
-    photoUrl: (data.image_url as string) ?? null,
+    // Foto del comercio con respaldo en benefits.image_url (ajuste del CEO a
+    // DI-TECH-002 v2, S1-B9) - no hay hueco visual mientras se puebla merchants.image_url.
+    photoUrl: merchantPhoto ?? (data.image_url as string) ?? null,
     details,
     links: {
       go: (data.how_to_get_there as string) ?? null,
@@ -477,6 +492,9 @@ export async function getBenefitDetail(benefitId: string): Promise<BenefitDetail
     },
     sourceProgramId: data.source_program_id as string,
     redemptionInstructions: (data.redemption_instructions as string | null) ?? null,
+    miaCategory,
+    verifiedAt: (data.verified_at as string | null) ?? null,
+    officialConditionsUrl: (data.original_source_url as string | null) ?? null,
   };
 }
 

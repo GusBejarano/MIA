@@ -17,6 +17,7 @@ export default function AdminNav({ role }: { role: "admin" | "analista" }) {
           { href: "/admin/users", label: "Usuarios" },
           { href: "/admin/pagos", label: "Pagos" },
           { href: "/admin/alertas", label: "Alertas" },
+          { href: "/admin/vigilante", label: "Vigilante" },
         ]
       : [{ href: "/admin/tasks", label: "Mis tareas" }];
 

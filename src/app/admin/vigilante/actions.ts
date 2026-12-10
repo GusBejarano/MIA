@@ -1,0 +1,118 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { requireAdminRole } from "@/lib/admin/guards";
+import { supabase } from "@/lib/mia/supabaseClient";
+import { approveProposal, correctAndApproveProposal, rejectProposal } from "@/lib/agent/proposalActions";
+import { runBenefactorReview } from "@/lib/agent/reviewCycle";
+
+async function triggerBackgroundWorker(programId: string, triggeredBy: "programada" | "manual"): Promise<void> {
+  const baseUrl = process.env.URL ?? process.env.DEPLOY_URL;
+  if (!baseUrl) {
+    // Sin entorno de Netlify (dev local, npm run dev) - corre en el mismo
+    // proceso. En produccion/Netlify, esto siempre dispara la Background
+    // Function real (hasta 15 min) en vez de bloquear la respuesta.
+    await runBenefactorReview(programId, triggeredBy);
+    return;
+  }
+  await fetch(`${baseUrl}/.netlify/functions/agent-review-worker`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ programId, triggeredBy }),
+  });
+}
+
+export async function triggerManualReviewAction(programId: string): Promise<void> {
+  await requireAdminRole();
+  await triggerBackgroundWorker(programId, "manual");
+  revalidatePath("/admin/vigilante");
+}
+
+export async function approveProposalAction(proposalId: string): Promise<void> {
+  const admin = await requireAdminRole();
+  await approveProposal(proposalId, admin.id);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function correctAndApproveProposalAction(
+  proposalId: string,
+  correctedData: Record<string, unknown>,
+  corrections: { campo: string; antes: string; despues: string }[]
+): Promise<void> {
+  const admin = await requireAdminRole();
+  await correctAndApproveProposal(proposalId, admin.id, correctedData, corrections);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function rejectProposalAction(proposalId: string): Promise<void> {
+  const admin = await requireAdminRole();
+  await rejectProposal(proposalId, admin.id);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function createBenefactorSourceAction(input: {
+  programId: string;
+  mechanism: "pagina_publica" | "documento_cargado";
+  url: string | null;
+  storagePath: string | null;
+  isPublic: boolean;
+  label: string | null;
+}): Promise<void> {
+  await requireAdminRole();
+  const { error } = await supabase.from("benefactor_sources").insert({
+    program_id: input.programId,
+    mechanism: input.mechanism,
+    url: input.url,
+    storage_path: input.storagePath,
+    is_public: input.isPublic,
+    label: input.label,
+  });
+  if (error) throw new Error(`No se pudo crear la fuente: ${error.message}`);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function toggleSourceActiveAction(sourceId: string, isActive: boolean): Promise<void> {
+  await requireAdminRole();
+  await supabase.from("benefactor_sources").update({ is_active: isActive }).eq("id", sourceId);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function updateReviewFrequencyAction(
+  programId: string,
+  frequency: "semanal" | "mensual",
+  reviewActive: boolean
+): Promise<void> {
+  await requireAdminRole();
+  await supabase
+    .from("programs")
+    .update({ review_frequency: frequency, review_active: reviewActive })
+    .eq("id", programId);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function reclassifyMerchantCategoryAction(merchantId: string, miaCategoryId: string): Promise<void> {
+  const admin = await requireAdminRole();
+  await supabase
+    .from("merchants")
+    .update({
+      mia_category_id: miaCategoryId,
+      mia_category_set_by: admin.id,
+      mia_category_set_at: new Date().toISOString(),
+    })
+    .eq("id", merchantId);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function uploadDocumentoCargadoAction(formData: FormData): Promise<{ storagePath: string }> {
+  await requireAdminRole();
+  const file = formData.get("file") as File;
+  const programId = formData.get("programId") as string;
+  if (!file) throw new Error("Falta el archivo.");
+
+  const storagePath = `${programId}/${Date.now()}-${file.name}`;
+  const { error } = await supabase.storage
+    .from("benefactor-sources")
+    .upload(storagePath, await file.arrayBuffer(), { contentType: file.type });
+  if (error) throw new Error(`No se pudo subir el documento: ${error.message}`);
+  return { storagePath };
+}
