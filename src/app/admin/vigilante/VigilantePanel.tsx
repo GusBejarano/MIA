@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { Fragment, useState, useTransition } from "react";
 import {
   approveProposalAction,
   correctAndApproveProposalAction,
@@ -187,6 +187,8 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
 function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRow[] }) {
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
 
   function runReview(programId: string) {
     setError(null);
@@ -197,13 +199,30 @@ function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRo
     });
   }
 
+  const needle = filter.trim().toLowerCase();
+  const filteredPrograms = needle ? programs.filter((p) => p.name.toLowerCase().includes(needle)) : programs;
+
+  const summary = filteredPrograms
+    .map((p) => {
+      const programRuns = runs.filter((r) => r.program_id === p.id);
+      const totalCost = programRuns.reduce((sum, r) => sum + Number(r.cost_usd), 0);
+      return { program: p, programRuns, totalCost, totalRuns: programRuns.length, lastRun: programRuns[0] ?? null };
+    })
+    .sort((a, b) => b.totalCost - a.totalCost);
+
   return (
     <div className="space-y-6 text-sm">
       <section className="space-y-2 rounded border border-zinc-200 p-3">
         <h3 className="font-semibold">Probar revisión</h3>
         {error && <p className="rounded bg-red-50 p-2 text-xs text-red-700">{error}</p>}
+        <input
+          className="w-full max-w-xs border p-1 text-xs"
+          placeholder="Filtrar benefactor..."
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        />
         <div className="flex flex-wrap gap-2">
-          {programs.map((p) => (
+          {filteredPrograms.map((p) => (
             <div key={p.id} className="flex items-center gap-2 rounded border border-zinc-200 p-2">
               <span>{p.name}</span>
               <select
@@ -237,36 +256,76 @@ function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRo
               </button>
             </div>
           ))}
+          {filteredPrograms.length === 0 && <p className="text-zinc-500">Ningún benefactor coincide con el filtro.</p>}
         </div>
       </section>
 
       <section className="space-y-2">
-        <h3 className="font-semibold">Historial</h3>
+        <h3 className="font-semibold">Historial por benefactor</h3>
         <table className="w-full text-left text-xs">
           <thead>
             <tr className="text-zinc-500">
               <th>Benefactor</th>
-              <th>Inicio</th>
-              <th>Estado</th>
-              <th>Disparado por</th>
-              <th>Fuentes</th>
-              <th>Cambios</th>
-              <th>Propuestas</th>
-              <th>Costo</th>
+              <th>Ejecuciones</th>
+              <th>Última ejecución</th>
+              <th>Último estado</th>
+              <th>Costo total</th>
+              <th />
             </tr>
           </thead>
           <tbody>
-            {runs.map((r) => (
-              <tr key={r.id} className="border-t border-zinc-100">
-                <td>{programs.find((p) => p.id === r.program_id)?.name ?? r.program_id}</td>
-                <td>{new Date(r.started_at).toLocaleString("es-CO")}</td>
-                <td>{r.status}</td>
-                <td>{r.triggered_by}</td>
-                <td>{r.sources_reviewed}</td>
-                <td>{r.changes_detected}</td>
-                <td>{r.proposals_created}</td>
-                <td>${r.cost_usd.toFixed(4)}</td>
-              </tr>
+            {summary.map(({ program, programRuns, totalCost, totalRuns, lastRun }) => (
+              <Fragment key={program.id}>
+                <tr className="border-t border-zinc-100">
+                  <td>{program.name}</td>
+                  <td>{totalRuns}</td>
+                  <td>{lastRun ? new Date(lastRun.started_at).toLocaleString("es-CO") : "—"}</td>
+                  <td>{lastRun?.status ?? "—"}</td>
+                  <td>${totalCost.toFixed(4)}</td>
+                  <td>
+                    {totalRuns > 0 && (
+                      <button
+                        className="text-blue-700 underline"
+                        onClick={() => setExpandedId(expandedId === program.id ? null : program.id)}
+                      >
+                        {expandedId === program.id ? "Ocultar detalle" : "Ver detalle"}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+                {expandedId === program.id && (
+                  <tr className="border-t border-zinc-100 bg-zinc-50">
+                    <td colSpan={6} className="p-2">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="text-zinc-500">
+                            <th>Inicio</th>
+                            <th>Estado</th>
+                            <th>Disparado por</th>
+                            <th>Fuentes</th>
+                            <th>Cambios</th>
+                            <th>Propuestas</th>
+                            <th>Costo</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {programRuns.map((r) => (
+                            <tr key={r.id} className="border-t border-zinc-200">
+                              <td>{new Date(r.started_at).toLocaleString("es-CO")}</td>
+                              <td>{r.status}</td>
+                              <td>{r.triggered_by}</td>
+                              <td>{r.sources_reviewed}</td>
+                              <td>{r.changes_detected}</td>
+                              <td>{r.proposals_created}</td>
+                              <td>${Number(r.cost_usd).toFixed(4)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             ))}
           </tbody>
         </table>

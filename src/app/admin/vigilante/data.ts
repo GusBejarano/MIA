@@ -29,7 +29,9 @@ export type RunRow = {
   sources_reviewed: number;
   changes_detected: number;
   proposals_created: number;
-  cost_usd: number;
+  // Postgres "numeric" vuelve como string via PostgREST (evita perder precision
+  // en JS); se convierte con Number() en el punto de uso, nunca aqui.
+  cost_usd: string | number;
   error_detail: string | null;
 };
 
