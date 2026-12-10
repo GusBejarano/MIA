@@ -6,7 +6,10 @@ import { supabase } from "@/lib/mia/supabaseClient";
 import { approveProposal, correctAndApproveProposal, rejectProposal } from "@/lib/agent/proposalActions";
 import { runBenefactorReview } from "@/lib/agent/reviewCycle";
 
-async function triggerBackgroundWorker(programId: string, triggeredBy: "programada" | "manual"): Promise<void> {
+async function triggerBackgroundWorker(
+  programId: string,
+  triggeredBy: "programada" | "manual"
+): Promise<{ ok: true } | { ok: false; error: string }> {
   // DEPLOY_PRIME_URL respeta el subdominio de branch (dev.descuentosinteligentes.com)
   // y en produccion es igual a URL. `URL` por si sola SIEMPRE apunta al dominio de
   // produccion sin importar el contexto, asi que no puede ir primero: en un branch
@@ -17,22 +20,31 @@ async function triggerBackgroundWorker(programId: string, triggeredBy: "programa
     // proceso. En produccion/Netlify, esto siempre dispara la Background
     // Function real (hasta 15 min) en vez de bloquear la respuesta.
     await runBenefactorReview(programId, triggeredBy);
-    return;
+    return { ok: true };
   }
-  const res = await fetch(`${baseUrl}/.netlify/functions/agent-review-worker`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ programId, triggeredBy }),
-  });
-  if (!res.ok) {
-    throw new Error(`No se pudo disparar la revision (${baseUrl}): HTTP ${res.status}`);
+  try {
+    const res = await fetch(`${baseUrl}/.netlify/functions/agent-review-worker`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ programId, triggeredBy }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `No se pudo disparar la revisión (${baseUrl}): HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `No se pudo contactar al worker (${baseUrl}): ${message}` };
   }
 }
 
-export async function triggerManualReviewAction(programId: string): Promise<void> {
+export async function triggerManualReviewAction(
+  programId: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
   await requireAdminRole();
-  await triggerBackgroundWorker(programId, "manual");
+  const result = await triggerBackgroundWorker(programId, "manual");
   revalidatePath("/admin/vigilante");
+  return result;
 }
 
 export async function approveProposalAction(proposalId: string): Promise<void> {

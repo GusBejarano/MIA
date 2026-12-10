@@ -193,9 +193,11 @@ function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRo
   function runReview(programId: string) {
     setError(null);
     startTransition(() => {
-      triggerManualReviewAction(programId).catch((err) =>
-        setError(err instanceof Error ? err.message : "Error desconocido al disparar la revisión.")
-      );
+      triggerManualReviewAction(programId)
+        .then((result) => {
+          if (!result.ok) setError(result.error);
+        })
+        .catch((err) => setError(err instanceof Error ? err.message : "Error desconocido al disparar la revisión."));
     });
   }
 
