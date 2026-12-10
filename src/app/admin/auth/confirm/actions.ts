@@ -23,5 +23,14 @@ export async function confirmHashSessionAction(accessToken: string, refreshToken
     redirect(`/admin/login?error=${encodeURIComponent(error.message)}`);
   }
 
+  // Igual que en /admin/auth/callback (ver su comentario): un usuario que
+  // ya tenia TOTP verificado queda en aal1 tras este link (invitacion o
+  // recovery, ambos implicitos) - necesita confirmar su codigo antes de
+  // poder cambiar la contraseña, porque Supabase exige aal2 con MFA activo.
+  const { data: factors } = await supabase.auth.mfa.listFactors();
+  if (factors?.totp.some((f) => f.status === "verified")) {
+    redirect("/admin/mfa/verify");
+  }
+
   redirect("/admin/set-password");
 }

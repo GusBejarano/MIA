@@ -12,6 +12,7 @@ const PUBLIC_ADMIN_PATHS = [
   "/admin/auth/confirm",
   "/admin/set-password",
   "/admin/mfa/enroll",
+  "/admin/mfa/verify",
 ];
 
 export async function middleware(request: NextRequest) {
