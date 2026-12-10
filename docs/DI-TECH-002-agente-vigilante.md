@@ -1,8 +1,9 @@
-# DI-TECH-002 v2 — Diseño del agente vigilante (Entrega 1.2)
+# DI-TECH-002 v3 — Diseño del agente vigilante (Entrega 1.2)
 
-**Fecha:** 2026-12-09
-**Reemplaza:** la sección "Diseño del agente" / Entrega 1.2 de `DI-TECH-S1 v1`, y la versión v1 de este documento.
-**Responde a:** la respuesta de producto y CEO a DI-TECH-002 · PAUSA 1 (2026-12-09): enfoque aprobado, con 8 ajustes y 3 puntos a precisar, listados abajo con su solución. **No se ha escrito ni una línea de código de Fase 2.**
+**Fecha:** 2026-12-10
+**Reemplaza:** la sección "Diseño del agente" / Entrega 1.2 de `DI-TECH-S1 v1`, y las versiones v1/v2 de este documento.
+**Responde a (v2):** la respuesta de producto y CEO a DI-TECH-002 · PAUSA 1 (2026-12-09): enfoque aprobado, con 8 ajustes y 3 puntos a precisar, listados abajo con su solución. Las secciones 0-8 son v2 sin cambios (ya aprobadas, ya construidas y desplegadas en `mia-dev`).
+**Responde a (v3):** el pedido de producto "Ajuste de producto a la Entrega 1.2 · Agente explorador" (2026-12-10): para USB Cali (y benefactores similares) los beneficios están repartidos en varias páginas con PDF públicos, y se requiere que la IA navegue el sitio por su cuenta a partir de una sola URL, en vez de depender de que cada página/PDF se dé de alta a mano. **Esto es un addendum — solo agrega la sección 9. No se ha escrito ni una línea de código de este addendum; queda pendiente de tu aprobación de producto antes de construir (ver cierre del documento).**
 
 Vocabulario de este documento: Benefactor, Convenio, Comercio, Sede/Canal, Beneficio, Beneficiario. Nunca "afiliado". Sin menciones públicas de gamificación, MIACoins ni FIND ME.
 
@@ -281,9 +282,107 @@ Igual que v1, más:
 
 ---
 
-## Cambios pendientes de tu aprobación antes de Fase 2
+## 9. Agente explorador — exploración guiada por IA (addendum v3)
 
-1. La lista de Categorías MIA propuesta en la sección 2.5 (no se carga hasta que la confirmes).
-2. Todo lo demás de este documento ya incorpora los 8 ajustes y las 3 precisiones que pediste.
+Hoy cada `benefactor_sources` es una página o documento dado de alta a mano. Para un benefactor como USB Cali, con decenas de páginas y un PDF por beneficio, eso no escala. Este addendum agrega un modo de **exploración**: desde una única URL semilla, la IA decide qué enlaces seguir, como lo haría una persona — no hay una regla fija de "sigue todo lo que tenga /beneficios/ en la ruta".
 
-¿Apruebas DI-TECH-002 v2 para arrancar la Fase 2, o la lista de categorías de la sección 2.5 necesita cambios primero?
+### 9.1 Marcar una fuente como semilla de exploración
+
+Columnas nuevas en `benefactor_sources` (solo tienen sentido cuando `mechanism = 'pagina_publica'`):
+
+| Columna | Tipo | Nota |
+|---|---|---|
+| `explore` | boolean default false | si es `true`, esta fuente es una **semilla**: no se trata como una página única a hashear, sino como el punto de partida de una exploración |
+| `parent_source_id` | uuid fk nullable → `benefactor_sources.id` | solo en sub-fuentes descubiertas por exploración: apunta siempre a la semilla (no a la página intermedia que enlazó hacia ella — la cadena completa de navegación vive en el mapa de la sección 9.3, no en la BD relacional) |
+| `explore_max_pages` | int default 200 | tope de páginas distintas visitadas por corrida de exploración |
+| `explore_max_pdf_mb` | int default 10 | tope de tamaño por PDF; uno más grande se descarta (queda en "descartadas", 9.3) sin leerlo |
+| `explore_pause_ms` | int default 500 | pausa entre visitas sucesivas al mismo dominio (cortesía con el sitio del benefactor, evita parecer un ataque) |
+| `explore_cost_cap_usd` | numeric default 2.00 | tope de costo de IA **de la exploración**, separado del tope de USD 0.50 de la revisión semanal (ver 9.5) |
+| `explore_frequency` | text (`mensual`\|`semanal`) default `mensual` | cada cuánto se repite una exploración **completa** (no confundir con la revisión semanal normal de las sub-fuentes ya mapeadas, 9.4) |
+| `last_explored_at` | timestamptz nullable | cuándo terminó la última exploración completa |
+
+Solo estas columnas son nuevas; una semilla sigue siendo una fila de `benefactor_sources` como cualquier otra (mismo `program_id`, misma tabla).
+
+### 9.2 Cómo decide la IA qué enlaces seguir
+
+Por cada página visitada durante una exploración:
+
+1. Se descarga el HTML, se limpia a texto (igual que 2.3) y, aparte, se extraen todos los `<a href>` de esa misma página (texto ancla + URL resuelta a absoluta), **filtrados primero por código a solo las del mismo dominio del benefactor** — la IA nunca ve ni puede proponer seguir un enlace externo.
+2. Ese texto limpio + la lista de enlaces candidatos (con su texto ancla) se envían a **Haiku 5.5** en un solo prompt, pidiendo clasificar la página en una de tres categorías:
+   - `tiene_beneficios`: la página en sí describe uno o más beneficios concretos.
+   - `lleva_a_beneficios`: no tiene beneficios ella misma, pero por su contenido/estructura (ej. un índice de categorías, un menú de "Convenios") es razonable seguir explorando desde aquí.
+   - `descartar`: no tiene relación (noticias, admisiones, contacto, prensa, trabaja con nosotros, etc.).
+3. Si la clasificación es `lleva_a_beneficios`, la misma llamada devuelve **la sublista de enlaces que vale la pena seguir**, cada uno con una razón breve (para el informe de descartadas, 9.3). La IA puede descartar enlaces de la misma página que a simple vista parecen irrelevantes (ej. "Política de privacidad" dentro del pie de página), sin necesidad de visitarlos.
+4. Si la clasificación es `tiene_beneficios`, en esa misma pasada ya se envía el contenido a extracción normal (Haiku 5.5, igual que el paso 2 del ciclo existente en la sección 4) — no se visita la página dos veces.
+
+Un PDF enlazado se detecta por `content-type`/extensión antes de descargar el cuerpo completo (para poder aplicar el tope de tamaño de 9.1 sin bajar el archivo entero si excede el límite); si pasa el filtro de tamaño, se lee como **documento PDF nativo** (bloque de documento de la API de Claude, igual que ya soporta `extractBenefits` para `documento_cargado` — sin librería nueva) y se clasifica igual que una página: puede ser `tiene_beneficios` directamente.
+
+### 9.3 El mapa del benefactor
+
+El resultado de cada exploración se guarda en `benefactor_profile.profile` (misma tabla de 2.9, no una tabla nueva), bajo una clave nueva `site_map`:
+
+```json
+{
+  "site_map": {
+    "seed_source_id": "uuid",
+    "last_explored_at": "2026-12-10T...",
+    "paginas_con_beneficios": [
+      { "source_id": "uuid", "url": "https://usbcali.edu.co/.../pagina-x", "descubierta_via": "https://usbcali.edu.co/mas-beneficios" }
+    ],
+    "pdf_encontrados": [
+      { "source_id": "uuid", "url": "https://usbcali.edu.co/.../beneficio-y.pdf", "descubierta_via": "https://usbcali.edu.co/.../pagina-x", "tamano_mb": 1.2 }
+    ],
+    "descartadas": [
+      { "url": "https://usbcali.edu.co/noticias", "motivo": "seccion de noticias, sin relacion con beneficios" },
+      { "url": "https://usbcali.edu.co/.../folleto-grande.pdf", "motivo": "PDF de 14 MB, excede el tope de 10 MB" }
+    ],
+    "paginas_visitadas_total": 87,
+    "detenida_por": null
+  }
+}
+```
+
+Cada entrada de `paginas_con_beneficios`/`pdf_encontrados` corresponde 1 a 1 con una fila real nueva en `benefactor_sources` (`parent_source_id` = la semilla, `url` = la URL exacta de esa página o PDF, `content_hash` calculado igual que en 2.3 según su tipo) — esas son las **sub-fuentes** que de ahí en adelante entran al ciclo de revisión normal de la sección 4, exactamente igual que una fuente dada de alta a mano. `descartadas` **no** genera filas en `benefactor_sources` — vive solo en el JSON, para el informe de operación (9.8); no tiene sentido revisarlas de nuevo en cada corrida semanal, solo se reconsideran en la siguiente exploración completa (9.4), porque el contenido de una página descartada puede cambiar con el tiempo.
+
+### 9.4 Revisión semanal vs. re-exploración completa
+
+- **Revisión semanal** (igual que hoy, sección 4): va directo a las sub-fuentes ya mapeadas (`benefactor_sources` con `parent_source_id` = la semilla), sin volver a decidir navegación. Si el hash de una sub-fuente cambió, se extrae de nuevo (gasta del tope de USD 0.50 semanal, sin cambios respecto a v2).
+- **Enlaces nuevos encontrados en una página ya mapeada:** si una sub-fuente de tipo página (no PDF) cambió de hash en la revisión semanal, además de re-extraer sus beneficios se vuelve a correr el paso 9.2 (clasificación + enlaces) sobre su contenido actual. Si aparecen enlaces que no están ya en el mapa, se exploran (mismo mecanismo de 9.2), acotado por el mismo tope de páginas/costo de exploración (9.1) — **no** por el tope semanal de USD 0.50. Si una página no cambió de hash, no se revisan sus enlaces (se asume que la estructura sigue igual), así que esto no agrega costo en la mayoría de las revisiones semanales.
+- **Re-exploración completa:** por defecto mensual (`explore_frequency`), recorre el sitio desde la semilla otra vez completo (ignorando el mapa anterior para la navegación, aunque sí reutiliza los hashes ya guardados de las sub-fuentes que no cambiaron, para no gastar IA de más). Sirve para encontrar páginas nuevas que no se llegan a descubrir solo por "enlaces nuevos en páginas ya mapeadas" (ej. una sección totalmente nueva del sitio). También disponible bajo demanda con un botón **"Explorar de nuevo"** en el panel admin, que fuerza esta re-exploración completa sin esperar a `explore_frequency`.
+
+### 9.5 Topes de costo y de tiempo
+
+- **Costo de exploración:** `explore_cost_cap_usd` (default USD 2.00) es un tope **acumulado por corrida de exploración** (inicial, mensual, o manual vía "Explorar de nuevo"), separado del tope de USD 0.50 de la revisión semanal — cubre tanto las llamadas de clasificación/navegación (9.2) como la extracción de beneficios de las páginas/PDF que resultan `tiene_beneficios` durante esa misma exploración. Se revisa antes de visitar cada página nueva, igual que hoy se revisa antes de cada fuente en la revisión semanal (sección 3).
+- **Tiempo:** la exploración corre dentro de la misma Background Function (hasta 15 min reales, sección 3). Si se acerca al límite de tiempo antes de agotar el tope de páginas o de costo, se detiene limpio igual que hoy (`detenida_por_tiempo`), dejando el mapa parcial guardado (lo ya visitado no se repite en la siguiente corrida) y registrando en `site_map.detenida_por` el motivo ("tiempo").
+- **Páginas:** si se llega a `explore_max_pages` antes de agotar tiempo o costo, la corrida **no es un error** — se detiene y se marca `agent_runs.status = 'completada'` (parcial), con `site_map.detenida_por = "limite_de_paginas"` y el resto de la frontera de enlaces pendientes guardada para continuar en la siguiente corrida de exploración, sin repetir lo ya visitado (misma lógica de reanudación idempotente que ya existe para fuentes no exploradas, sección 3).
+
+### 9.6 Trazabilidad al aprobar
+
+Sin cambios de diseño respecto a 2.7: `original_source_url` se fija con la `url` de la **sub-fuente específica** (la página o el PDF exacto de donde salió ese beneficio en particular), no con la URL de la semilla — esto ya funciona porque cada sub-fuente descubierta por exploración es una fila de `benefactor_sources` con su propia `url`, igual que una fuente dada de alta a mano.
+
+### 9.7 Ausencias con exploración
+
+Extiende la regla del ajuste 6 (sección 4, paso 4) al caso granular de sub-fuentes: un beneficio solo suma `consecutive_absences` si **(a)** su sub-fuente específica (la página o el PDF del mapa del que salió) se intentó leer en esta corrida y ya no está enlazada desde la página que antes la enlazaba, o responde con error (404/410/etc.), **y (b)** la página semilla de ese benefactor se leyó con éxito en esta misma corrida. Si la semilla falló, no se concluye nada sobre ninguna sub-fuente suya (igual espíritu que hoy: sin suficiente información, no hay ausencia). Si la sub-fuente ya no está enlazada **pero su URL todavía responde directamente** (ej. un PDF que sigue publicado pero ya no referenciado desde ningún menú), igual cuenta como señal de ausencia — lo que importa es si sigue siendo parte navegable del catálogo del benefactor, no solo si el archivo existe.
+
+### 9.8 Informe de operación
+
+Nueva vista en el panel (dentro de Vigilante, pestaña **Revisiones**, al expandir el detalle de una corrida de exploración — reutiliza el detalle por benefactor que ya existe) mostrando, por corrida: páginas visitadas, páginas con beneficios, PDF leídos, secciones descartadas (URL + motivo, de `site_map.descartadas`), beneficios encontrados, y costo real — todo se lee de `benefactor_profile.profile.site_map` + `agent_proposals`/`agent_runs` de esa corrida; no requiere tabla nueva para el informe en sí.
+
+### 9.9 Alcance y lo que no cambia
+
+- Solo aplica a `mechanism = 'pagina_publica'` con `explore = true`. Una fuente `documento_cargado` o una `pagina_publica` sin `explore` sigue funcionando exactamente igual que en v2 (sección 2.1, 2.3) — este addendum no es obligatorio para benefactores donde dar de alta cada fuente a mano ya es manejable.
+- Las categorías MIA, el perfil de extracción (2.9), el emparejamiento `pg_trgm` (4.3), y todo el resto del ciclo de revisión y de las propuestas (sección 2.10, 4, 5) se aplican sin cambios a las sub-fuentes descubiertas por exploración — para el resto del sistema, una sub-fuente es una `benefactor_sources` más.
+
+---
+
+## Cambios pendientes de tu aprobación
+
+**De v2:** ya resueltos — la lista de Categorías MIA (16 categorías, sección 2.5) fue aprobada y cargada; Fase 2 completa, desplegada en `mia-dev`, en pruebas (S1-H).
+
+**De v3 (este addendum, sección 9) — pendiente, nada construido todavía:**
+
+1. ¿Apruebas el mecanismo de decisión de la IA (9.2: clasificar cada página en `tiene_beneficios`/`lleva_a_beneficios`/`descartar` + elegir enlaces a seguir), o prefieres algún ajuste (ej. un cuarto estado, un límite de profundidad de navegación además del límite de páginas)?
+2. ¿Apruebas que el mapa viva en `benefactor_profile.profile.site_map` (JSON) + filas nuevas en `benefactor_sources` para las sub-fuentes útiles, en vez de una tabla nueva dedicada al mapa?
+3. ¿Los valores por defecto de los topes (200 páginas, 10 MB por PDF, USD 2.00 de exploración, re-exploración mensual) te sirven tal cual, o alguno necesita otro valor antes de construir?
+
+Una vez confirmes estos tres puntos, se construye el addendum completo y la primera exploración real de USB Cali se corre y se reporta contra el catálogo real (beneficios encontrados vs. los 96 activos de USB Cali hoy, PDF encontrados, costo real) antes de darlo por cerrado.
