@@ -10,7 +10,7 @@ export default function SetPasswordPage() {
     <div className="mx-auto mt-24 max-w-sm px-4">
       <h1 className="mb-1 text-xl font-bold text-zinc-900">Define tu contraseña</h1>
       <p className="mb-6 text-sm text-zinc-500">
-        Este es tu primer ingreso al panel de administración de MIA.
+        Define la contraseña con la que vas a entrar al panel de administración de MIA.
       </p>
       <form action={formAction} className="flex flex-col gap-3">
         <input

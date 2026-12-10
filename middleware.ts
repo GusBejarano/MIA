@@ -7,6 +7,7 @@ import { NextResponse, type NextRequest } from "next/server";
 // sesion porque SON el propio flujo de autenticacion/2FA:
 const PUBLIC_ADMIN_PATHS = [
   "/admin/login",
+  "/admin/forgot-password",
   "/admin/auth/callback",
   "/admin/auth/confirm",
   "/admin/set-password",
