@@ -16,7 +16,7 @@ import type { AvatarKey } from "@/lib/mia/store";
 import type { DetailSheetMessage } from "@/lib/mia/uiMessages";
 import { suggestionsChatGreeting } from "@/lib/mia/copy";
 
-type Step = "welcome" | "connect" | "cities" | "tabs";
+type Step = "welcome" | "connect" | "cities" | "policy-gate" | "tabs";
 
 // Lista de indicativos (hoy un solo valor, ya seleccionado por defecto) -
 // separar el indicativo del numero local estandariza como queda el
@@ -75,6 +75,15 @@ export default function MiaHome() {
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Casilla obligatoria de la politica de datos (S1-A1) - en la pantalla
+  // de bienvenida (usuario nuevo o nuevo en este dispositivo) y en el
+  // gate (usuario que regresa y la version vigente cambio desde su ultima
+  // aceptacion). Dos booleans de UI separados, ninguno viaja al backend:
+  // lo unico que se guarda es el resultado del POST a onboarding/start.
+  const [policyChecked, setPolicyChecked] = useState(false);
+  const [gatePolicyChecked, setGatePolicyChecked] = useState(false);
+  const [gateLoading, setGateLoading] = useState(false);
+  const [gateError, setGateError] = useState<string | null>(null);
 
   const [chatBootstrap, setChatBootstrap] = useState<ChatBootstrap | null>(null);
   const [chatOverlayOpen, setChatOverlayOpen] = useState(false);
@@ -114,6 +123,7 @@ export default function MiaHome() {
           cities?: string[];
           connections?: { programName: string; prioridad: number }[];
           profile?: { avatar: AvatarKey; name?: string | null };
+          policyAccepted?: boolean;
         }) => {
           setCities(data.cities ?? []);
           setAvatar(data.profile?.avatar ?? "negro");
@@ -124,6 +134,11 @@ export default function MiaHome() {
               ? null
               : { name: sorted[0].programName, extraCount: sorted.length - 1 }
           );
+          // Gate de version nueva (S1-A1) - solo para quien llega aqui
+          // directo desde localStorage (ver el useEffect de abajo), nunca
+          // quien acaba de pasar por la pantalla de bienvenida (esa ya
+          // registro la aceptacion vigente momentos antes).
+          if (data.policyAccepted === false) setStep("policy-gate");
         }
       )
       .catch(() => {});
@@ -169,7 +184,7 @@ export default function MiaHome() {
     const localDigits = localPhoneInput.replace(/\D/g, "");
     const trimmedPhone = localDigits ? `${countryCode}${localDigits}` : "";
     const trimmedName = nameInput.trim();
-    if (!trimmedPhone || !trimmedName || loading) return;
+    if (!trimmedPhone || !trimmedName || !policyChecked || loading) return;
 
     setLoading(true);
     setError(null);
@@ -177,7 +192,7 @@ export default function MiaHome() {
       const res = await fetch("/api/mia/onboarding/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: trimmedPhone, name: trimmedName }),
+        body: JSON.stringify({ phone: trimmedPhone, name: trimmedName, acceptPolicy: true }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Algo salió mal");
@@ -210,6 +225,27 @@ export default function MiaHome() {
   function finishOnboarding() {
     if (userId) rememberUser(phone, userId);
     setStep("tabs");
+  }
+
+  /** Resuelve el gate de politica (S1-A1) para quien regresa directo desde localStorage y la version vigente cambio desde su ultima aceptacion. */
+  async function handleGateAccept() {
+    if (!gatePolicyChecked || gateLoading) return;
+    setGateLoading(true);
+    setGateError(null);
+    try {
+      const res = await fetch("/api/mia/onboarding/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone, acceptPolicy: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Algo salió mal");
+      setStep("tabs");
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : "Algo salió mal");
+    } finally {
+      setGateLoading(false);
+    }
   }
 
   // Tocar una tarjeta en un grid muestra el detalle directo - reutiliza el
@@ -348,15 +384,40 @@ export default function MiaHome() {
                 className="w-full min-w-0 rounded-full border border-zinc-200 px-5 py-3 text-center text-base text-mia-ink outline-none focus:border-mia-violet"
               />
             </div>
+
+            <label className="flex items-start gap-2 text-left text-xs text-zinc-500">
+              <input
+                type="checkbox"
+                checked={policyChecked}
+                onChange={(e) => setPolicyChecked(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-mia-violet"
+              />
+              <span>
+                Acepto la{" "}
+                <a
+                  href="/legal/politica-de-datos.html"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-semibold text-mia-violet underline"
+                >
+                  Política de tratamiento de datos personales
+                </a>{" "}
+                de Descuentos Inteligentes.
+              </span>
+            </label>
+
             <button
               type="submit"
-              disabled={loading || !localPhoneInput.trim() || !nameInput.trim()}
+              disabled={loading || !localPhoneInput.trim() || !nameInput.trim() || !policyChecked}
               className="w-full rounded-full bg-gradient-to-r from-mia-violet to-mia-cyan px-5 py-3 text-base font-semibold text-white transition-opacity disabled:opacity-50"
             >
-              {loading ? "Conectando..." : "Empezar a chatear"}
+              {loading ? "Conectando..." : "Encontrar mis beneficios"}
             </button>
           </form>
 
+          {!policyChecked && (localPhoneInput.trim() || nameInput.trim()) && (
+            <p className="text-xs text-amber-600">Acepta la política para continuar</p>
+          )}
           {error && <p className="text-sm text-red-500">{error}</p>}
 
           <p className="text-xs text-zinc-400">
@@ -381,6 +442,59 @@ export default function MiaHome() {
     return (
       <div className="flex flex-1 flex-col items-center justify-center bg-white px-6 py-8">
         <OnboardingCities userId={userId} onContinue={finishOnboarding} />
+      </div>
+    );
+  }
+
+  // Gate de version nueva de la politica (S1-A1) - solo para quien regresa
+  // directo desde localStorage (ver loadHeaderData) sin haber pasado por
+  // la pantalla de bienvenida desde que esta version se publico.
+  if (step === "policy-gate") {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center bg-white px-6 py-8">
+        <main className="flex w-full max-w-sm flex-col items-center gap-5 text-center">
+          <p className="text-lg font-semibold text-mia-ink">
+            Actualizamos nuestra política de datos
+          </p>
+          <p className="text-sm text-zinc-600">
+            Para seguir usando MIA, acepta la versión vigente.
+          </p>
+
+          <label className="flex items-start gap-2 text-left text-xs text-zinc-500">
+            <input
+              type="checkbox"
+              checked={gatePolicyChecked}
+              onChange={(e) => setGatePolicyChecked(e.target.checked)}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-mia-violet"
+            />
+            <span>
+              Acepto la{" "}
+              <a
+                href="/legal/politica-de-datos.html"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-mia-violet underline"
+              >
+                Política de tratamiento de datos personales
+              </a>{" "}
+              de Descuentos Inteligentes.
+            </span>
+          </label>
+
+          <button
+            type="button"
+            onClick={handleGateAccept}
+            disabled={!gatePolicyChecked || gateLoading}
+            className="w-full rounded-full bg-gradient-to-r from-mia-violet to-mia-cyan px-5 py-3 text-base font-semibold text-white transition-opacity disabled:opacity-50"
+          >
+            {gateLoading ? "Guardando..." : "Continuar"}
+          </button>
+
+          {!gatePolicyChecked && (
+            <p className="text-xs text-amber-600">Acepta la política para continuar</p>
+          )}
+          {gateError && <p className="text-sm text-red-500">{gateError}</p>}
+        </main>
       </div>
     );
   }

@@ -43,7 +43,7 @@ export default function OnboardingCities({
       const res = await fetch("/api/mia/onboarding/cities", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId, cities: selected }),
+        body: JSON.stringify({ userId, cities: selected, fromOnboarding: true }),
       });
       if (!res.ok) throw new Error();
       onContinue();

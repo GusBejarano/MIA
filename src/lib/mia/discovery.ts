@@ -233,6 +233,7 @@ export async function getBenefitsForCategory(
     .from("benefits")
     .select("id, title, source_program_id, image_url")
     .eq("status", "activo")
+    .or(notExpiredFilter())
     .in("source_program_id", programIds)
     .overlaps("city_list", (scopeKeys ?? []) as string[])
     .contains("category_list", [categoryValue]);
@@ -306,6 +307,7 @@ export async function getSuggestions(
     .from("benefits")
     .select("id, title, source_program_id, image_url, category_list, conditions")
     .eq("status", "activo")
+    .or(notExpiredFilter())
     .overlaps("city_list", (scopeKeys ?? []) as string[]);
   if (error) {
     throw new Error(`No se pudieron consultar los beneficios activos: ${error.message}`);
@@ -445,6 +447,8 @@ export async function getBenefitDetail(benefitId: string): Promise<BenefitDetail
       "id, title, category, conditions, valid_until, image_url, company_url, social_media_url, how_to_get_there, address, source_program_id, redemption_instructions"
     )
     .eq("id", benefitId)
+    .eq("status", "activo")
+    .or(notExpiredFilter())
     .maybeSingle();
   if (error) {
     throw new Error(`No se pudo consultar el beneficio: ${error.message}`);
@@ -502,6 +506,23 @@ function startOfTodayBogotaISO(): string {
       bogotaShifted.getUTCDate()
     ) + BOGOTA_OFFSET_MS;
   return new Date(startUtcMs).toISOString();
+}
+
+/** Fecha de hoy (YYYY-MM-DD) en hora de Bogota - para comparar contra benefits.valid_until (columna date, sin hora). Mismo desfase que startOfTodayBogotaISO. */
+export function todayDateBogota(): string {
+  return startOfTodayBogotaISO().slice(0, 10);
+}
+
+/**
+ * Clausula .or() de Supabase para excluir beneficios vencidos (S1-A2) -
+ * un beneficio sin valid_until nunca vence, uno con valid_until se oculta
+ * desde el dia siguiente (ocultar, nunca borrar - ver docs/BD-CAMBIOS.md).
+ * Se le aplica a TODA consulta de beneficios que la app le muestra al
+ * beneficiario (Mis Beneficios, Cerca de ti, respuestas de MIA); el panel
+ * admin no la usa, ahi se necesitan ver los vencidos para gestionarlos.
+ */
+export function notExpiredFilter(): string {
+  return `valid_until.is.null,valid_until.gte.${todayDateBogota()}`;
 }
 
 // ------------------------------------------------------------
@@ -570,6 +591,7 @@ export async function getConnectedBenefits(
     .from("benefits")
     .select("id, title, source_program_id, image_url, category_list, city_list, conditions")
     .eq("status", "activo")
+    .or(notExpiredFilter())
     .in("source_program_id", programIds)
     .overlaps("city_list", scopeKeys);
   if (error) {
@@ -686,6 +708,7 @@ export async function getNearbyConnectedBenefits(
     .from("benefits")
     .select("id, title, source_program_id, image_url, category_list, city_list, conditions")
     .eq("status", "activo")
+    .or(notExpiredFilter())
     .in("source_program_id", programIds)
     .in("id", [...coordsByBenefit.keys()]);
   if (benefitsError) {

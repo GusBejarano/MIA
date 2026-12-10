@@ -21,6 +21,7 @@ import {
   markBusinessSearchUsed,
   logBusinessSearchEvent,
   getReminderThresholdDays,
+  logSuggestionSinResultado,
   selectPendingProfileField,
   recordProfileFieldAsked,
   recordProfileFieldAnswered,
@@ -71,6 +72,12 @@ Para empezar, ¿me compartes tu ubicación? La uso para mostrarte los descuentos
 // Idem para el mensaje que sigue cuando el usuario no comparte la
 // ubicacion - tambien fijo, en vez de generado, por la misma razon.
 const LOCATION_DECLINED_MESSAGE = `Sin problema, entiendo. Aunque no compartiste tu ubicación, sí puedo mostrarte las ciudades donde ya tenemos descuentos activos esperando por ti — elige la que te interese explorar:`;
+
+// Version corta para el chat flotante (suggestionsOnly, dev 2.5+) - ese
+// chat ya no maneja navegacion de ciudad por chips (ver comentario en
+// MiaHome.tsx), asi que no tiene sentido invitar a "elegir una ciudad"
+// ahi. Sprint 1 (S1-E1).
+const LOCATION_DECLINED_SUGGESTIONS_MESSAGE = `Sin problema, entiendo. Puedes preguntarme lo que necesites cuando quieras.`;
 
 // Valor especial del chip "Volver" en la pantalla de ciudades - le da al
 // usuario una segunda oportunidad real de conceder el permiso. Local (no en
@@ -375,18 +382,27 @@ export class OnboardingSession {
       return this.viewBenefitDetail(opts.viewDetailId);
     }
 
-    if (opts.suggestionsOnly) {
-      return this.resolveSuggestionQuery(userMessage);
-    }
-
+    // La ubicacion es el UNICO flujo realmente secuencial/obligatorio (ver
+    // comentario en el type Stage) - tiene que resolverse antes que
+    // cualquier otra cosa, suggestionsOnly incluido. Bug Sprint 0/S1-E1: el
+    // corte de suggestionsOnly estaba antes de este switch, asi que el
+    // chat flotante (que siempre manda suggestionsOnly=true) nunca llegaba
+    // a resolveLocationPermission/resolveCityChoice - la sesion quedaba
+    // atascada para siempre en location_permission, pidiendo la ubicacion
+    // en cada turno y bloqueando el input (ver showLocationButtons en
+    // ChatPanel.tsx).
     switch (this.stage) {
       case "location_permission":
         return this.resolveLocationPermission(opts);
       case "location_city_choice":
         return this.resolveCityChoice(userMessage, opts);
-      default:
-        return this.freeChat(userMessage, opts.chipSelection);
     }
+
+    if (opts.suggestionsOnly) {
+      return this.resolveSuggestionQuery(userMessage);
+    }
+
+    return this.freeChat(userMessage, opts.chipSelection);
   }
 
   private async resolveLocationPermission(opts: {
@@ -394,6 +410,7 @@ export class OnboardingSession {
     detectedCity?: string;
     lat?: number;
     lng?: number;
+    suggestionsOnly?: boolean;
   }): Promise<Turn> {
     if (opts.locationPermissionGranted) {
       const city = opts.detectedCity ?? "Cali";
@@ -420,7 +437,7 @@ export class OnboardingSession {
       }
       if (benefactores.length === 0) {
         await saveCityInterest(this.userId!, city);
-        return this.showCityChoice();
+        return this.showCityChoice({ suggestionsOnly: opts.suggestionsOnly });
       }
 
       // benefactores ya resuelto arriba - se lo pasamos para que no lo
@@ -428,7 +445,7 @@ export class OnboardingSession {
       return this.startBenefactorSelect(city, true, false, undefined, benefactores);
     }
 
-    return this.showCityChoice();
+    return this.showCityChoice({ suggestionsOnly: opts.suggestionsOnly });
   }
 
   /**
@@ -436,9 +453,21 @@ export class OnboardingSession {
    * Limpia cualquier benefactor/categoria ya elegidos - pertenecian a la
    * ciudad anterior, no tienen por que seguir siendo validos en la nueva.
    */
-  private async showCityChoice(): Promise<Turn> {
+  private async showCityChoice(opts: { suggestionsOnly?: boolean } = {}): Promise<Turn> {
     this.profile.selectedBenefactors = undefined;
     this.profile.selectedCategory = undefined;
+
+    // El chat flotante (suggestionsOnly) no maneja navegacion de ciudad
+    // por chips - en vez de esa pantalla, pasa directo a "done" (que cae
+    // en resolveSuggestionQuery en el proximo turno, ver
+    // handleUserMessage) para que la persona pueda escribir su busqueda
+    // libre de una vez, sin que la ciudad sin resolver bloquee nada.
+    if (opts.suggestionsOnly) {
+      this.stage = "done";
+      this.history.push({ role: "assistant", content: LOCATION_DECLINED_SUGGESTIONS_MESSAGE });
+      return { reply: LOCATION_DECLINED_SUGGESTIONS_MESSAGE, ui: [] };
+    }
+
     this.stage = "location_city_choice";
     this.history.push({ role: "assistant", content: LOCATION_DECLINED_MESSAGE });
     const cities = await getAvailableCities();
@@ -1026,6 +1055,9 @@ export class OnboardingSession {
     const matches = await getSuggestions(trimmed, this.profile.city ?? "", this.userId!, userProgramIds);
 
     if (matches.length === 0) {
+      // Embudo (S1-A5) - texto real de lo que pidio, para saber que falta
+      // en el catalogo. De mejor esfuerzo, nunca bloquea la respuesta.
+      logSuggestionSinResultado(this.userId!, trimmed).catch(() => {});
       const reply = await this.emit(
         `El usuario pidio una sugerencia: "${trimmed}", pero no se encontro ningun beneficio real que responda a eso en este momento. Dile con honestidad y respeto que por ahora no tienes algo asi, sin inventar nada.`
       );

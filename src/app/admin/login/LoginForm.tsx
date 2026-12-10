@@ -1,12 +1,13 @@
 "use client";
 
+import Link from "next/link";
 import { useActionState } from "react";
 import { loginAction, type LoginState } from "./actions";
 
-export default function LoginForm() {
+export default function LoginForm({ initialState }: { initialState?: LoginState }) {
   const [state, formAction, pending] = useActionState<LoginState | undefined, FormData>(
     loginAction,
-    undefined
+    initialState
   );
   const step = state?.step ?? "password";
 
@@ -56,6 +57,11 @@ export default function LoginForm() {
         >
           {pending ? "Verificando..." : step === "password" ? "Continuar" : "Confirmar"}
         </button>
+        {step === "password" && (
+          <Link href="/admin/forgot-password" className="text-center text-sm text-zinc-500 underline">
+            ¿Olvidaste tu contraseña?
+          </Link>
+        )}
       </form>
     </div>
   );

@@ -365,6 +365,208 @@ export async function getReminderThresholdDays(): Promise<number> {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_REMINDER_DAYS;
 }
 
+const DEFAULT_POLICY_VERSION = "1.0";
+
+/**
+ * Version vigente de la politica de tratamiento de datos (Sprint 1,
+ * S1-A1). Fuente de verdad: app_settings.policy_version, NO el archivo
+ * public/legal/politica-de-datos.html - leer ese archivo desde una
+ * funcion serverless de Netlify no es confiable (el publish de assets
+ * estaticos y el bundle de la funcion son pasos separados), asi que la
+ * version que el backend exige coincidir es esta fila de configuracion.
+ * Debe actualizarse a mano junto con el <meta name="policy-version"> del
+ * archivo cada vez que producto publique una version nueva del texto.
+ */
+export async function getCurrentPolicyVersion(): Promise<string> {
+  const { data, error } = await supabase
+    .from("app_settings")
+    .select("value")
+    .eq("key", "policy_version")
+    .maybeSingle();
+  if (error) {
+    throw new Error(`No se pudo leer app_settings: ${error.message}`);
+  }
+  return (data?.value as string | undefined) || DEFAULT_POLICY_VERSION;
+}
+
+/** Si el usuario ya acepto la version vigente de la politica (no una anterior). */
+export async function hasAcceptedPolicyVersion(userId: string, version: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("policy_acceptances")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("policy_version", version)
+    .limit(1)
+    .maybeSingle();
+  if (error) {
+    throw new Error(`No se pudo leer policy_acceptances: ${error.message}`);
+  }
+  return data !== null;
+}
+
+/** Registra una aceptacion real (version + fecha/hora) - historial, nunca se sobreescribe ni se borra una aceptacion previa. */
+export async function savePolicyAcceptance(userId: string, version: string) {
+  const { error } = await supabase
+    .from("policy_acceptances")
+    .insert({ user_id: userId, policy_version: version });
+  if (error) {
+    throw new Error(`No se pudo guardar la aceptacion de la politica: ${error.message}`);
+  }
+}
+
+/**
+ * Evento de embudo (S1-A5) que debe ocurrir UNA SOLA VEZ en la vida del
+ * usuario (registro_iniciado/registro_completo) - revisa si ya existe
+ * antes de insertar, para que un reintento o una segunda visita nunca lo
+ * duplique. Distinto de saveSessionStarted (ese si es por visita, no por
+ * usuario) y de los eventos de consulta/busqueda (esos SI se repiten,
+ * una fila por ocurrencia real).
+ */
+async function logFunnelEventOnce(
+  userId: string,
+  eventType: string,
+  payload?: Record<string, unknown>
+) {
+  const { data: existing, error: checkError } = await supabase
+    .from("events")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("event_type", eventType)
+    .limit(1)
+    .maybeSingle();
+  if (checkError) {
+    throw new Error(`No se pudo revisar el evento ${eventType}: ${checkError.message}`);
+  }
+  if (existing) return;
+
+  const { error } = await supabase
+    .from("events")
+    .insert({ user_id: userId, event_type: eventType, payload: payload ?? null });
+  if (error) {
+    throw new Error(`No se pudo registrar el evento ${eventType}: ${error.message}`);
+  }
+}
+
+/** "Inicio de registro" del embudo (S1-A5) - una sola vez por usuario, la primera vez que llega a /api/mia/onboarding/start. */
+export async function logRegistroIniciado(userId: string) {
+  await logFunnelEventOnce(userId, "registro_iniciado");
+}
+
+/** "Registro completo" del embudo (S1-A5) - una sola vez por usuario, al terminar OnB-3 (ver fromOnboarding en /api/mia/onboarding/cities). */
+export async function logRegistroCompleto(userId: string) {
+  await logFunnelEventOnce(userId, "registro_completo");
+}
+
+/** "Consulta a MIA" del embudo (S1-A5) - una fila por turno real contado (ver checkAndConsumeMiaQuery), con el texto para saber que pide la gente. De mejor esfuerzo, nunca bloquea la respuesta del chat. */
+export async function logConsultaMia(userId: string, message: string) {
+  const { error } = await supabase
+    .from("events")
+    .insert({ user_id: userId, event_type: "consulta_mia", payload: { message } });
+  if (error) {
+    console.error("No se pudo registrar el evento consulta_mia (no bloqueante):", error.message);
+  }
+}
+
+/** "Limite de consultas alcanzado" del embudo (S1-A5) - una fila por respuesta bloqueada (incluye reintentos mientras sigue bloqueado, es señal valida de frustracion). De mejor esfuerzo. */
+export async function logLimiteMiaAlcanzado(userId: string) {
+  const { error } = await supabase
+    .from("events")
+    .insert({ user_id: userId, event_type: "limite_mia_alcanzado" });
+  if (error) {
+    console.error("No se pudo registrar el evento limite_mia_alcanzado (no bloqueante):", error.message);
+  }
+}
+
+/** "Busqueda sin resultado" del tab Sugerencias (S1-A5) - distinto de business_search_miss (ese es solo para el buscador de negocio puntual). Guarda el texto para saber que pide la gente que hoy no se le puede responder. */
+export async function logSuggestionSinResultado(userId: string, need: string) {
+  const { error } = await supabase
+    .from("events")
+    .insert({ user_id: userId, event_type: "busqueda_sin_resultado", payload: { need } });
+  if (error) {
+    console.error("No se pudo registrar busqueda_sin_resultado (no bloqueante):", error.message);
+  }
+}
+
+const DEFAULT_MIA_QUERY_LIMIT = 10;
+const DEFAULT_MIA_QUERY_COOLDOWN_HOURS = 2;
+
+/** Limite de consultas a MIA y horas de renovacion (S1-A3) - leidos de app_settings para poder ajustarlos desde el admin sin deploy. */
+export async function getMiaQueryLimitConfig(): Promise<{ limit: number; cooldownHours: number }> {
+  const { data, error } = await supabase
+    .from("app_settings")
+    .select("key, value")
+    .in("key", ["mia_query_limit", "mia_query_cooldown_hours"]);
+  if (error) {
+    throw new Error(`No se pudo leer app_settings: ${error.message}`);
+  }
+  const byKey = new Map((data ?? []).map((r) => [r.key as string, r.value as string]));
+  const limit = Number(byKey.get("mia_query_limit"));
+  const cooldownHours = Number(byKey.get("mia_query_cooldown_hours"));
+  return {
+    limit: Number.isFinite(limit) && limit > 0 ? limit : DEFAULT_MIA_QUERY_LIMIT,
+    cooldownHours:
+      Number.isFinite(cooldownHours) && cooldownHours > 0
+        ? cooldownHours
+        : DEFAULT_MIA_QUERY_COOLDOWN_HOURS,
+  };
+}
+
+export type MiaQueryCheck =
+  | { allowed: true }
+  | { allowed: false; retryAt: string; limit: number; cooldownHours: number };
+
+/**
+ * Cuenta y limita las consultas a MIA (S1-A3) - SOLO llamadas de
+ * conversacion real (freeChat/resolveSuggestionQuery/resolveLocationPermission
+ * via handleUserMessage), nunca viewDetailId (ver "Mis Beneficios"/"Cerca
+ * de ti" en route.ts, que deben seguir disponibles sin limite).
+ *
+ * El paquete se agota a los `limit` usos; la renovacion (un paquete nuevo
+ * completo, no parcial) solo ocurre cuando ya pasaron `cooldownHours`
+ * desde la ULTIMA consulta que agoto el paquete - mientras siga
+ * bloqueado, reintentar NUNCA actualiza `mia_query_last_at` (si lo
+ * hiciera, cada reintento empujaria la hora de desbloqueo hacia
+ * adelante). Dos consultas simultaneas del mismo usuario podrian
+ * leer-y-escribir en una condicion de carrera minima - aceptable, el chat
+ * es de un usuario a la vez contra su propio telefono, mismo criterio de
+ * simplicidad que el resto de este archivo (sin transacciones/locks).
+ */
+export async function checkAndConsumeMiaQuery(userId: string): Promise<MiaQueryCheck> {
+  const [{ limit, cooldownHours }, { data, error }] = await Promise.all([
+    getMiaQueryLimitConfig(),
+    supabase
+      .from("users")
+      .select("mia_query_count_in_window, mia_query_last_at")
+      .eq("id", userId)
+      .single(),
+  ]);
+  if (error) {
+    throw new Error(`No se pudo leer el uso de consultas a MIA: ${error.message}`);
+  }
+
+  const count = (data?.mia_query_count_in_window as number | null) ?? 0;
+  const lastAt = data?.mia_query_last_at as string | null;
+
+  if (count >= limit && lastAt) {
+    const retryAt = new Date(new Date(lastAt).getTime() + cooldownHours * 60 * 60 * 1000);
+    if (retryAt.getTime() > Date.now()) {
+      return { allowed: false, retryAt: retryAt.toISOString(), limit, cooldownHours };
+    }
+  }
+
+  // Permitido - o bien dentro del paquete, o el paquete se renueva ahora
+  // (cuenta vuelve a 1, nunca queda en 0 con una consulta ya en curso).
+  const nextCount = count >= limit ? 1 : count + 1;
+  const { error: updateError } = await supabase
+    .from("users")
+    .update({ mia_query_count_in_window: nextCount, mia_query_last_at: new Date().toISOString() })
+    .eq("id", userId);
+  if (updateError) {
+    throw new Error(`No se pudo registrar la consulta a MIA: ${updateError.message}`);
+  }
+  return { allowed: true };
+}
+
 /**
  * Fija la calificacion de un beneficio (1-3), o la borra si `rating` es 0 -
  * la tabla tiene `CHECK (rating IN (1,2,3))`, 0 no es un valor guardable.

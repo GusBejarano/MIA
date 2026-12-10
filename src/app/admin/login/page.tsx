@@ -19,6 +19,19 @@ export default async function AdminLoginPage() {
     if (aal?.currentLevel === "aal2") {
       redirect("/admin");
     }
+
+    // Ya paso password (aal1) pero quedo a medio camino del segundo paso -
+    // una recarga completa del navegador (senal lenta, pestana recien
+    // reanudada, etc.) pierde el estado en memoria de LoginForm y, sin
+    // esto, lo regresaba al formulario de correo/contraseña como si nada
+    // hubiera pasado, aunque el password ya estuviera validado en el
+    // servidor. Se reconstruye el paso correcto desde la sesion real en
+    // vez de confiar solo en el estado del cliente.
+    const { data: factors } = await supabase.auth.mfa.listFactors();
+    const verifiedTotp = factors?.totp.find((f) => f.status === "verified");
+    if (verifiedTotp) {
+      return <LoginForm initialState={{ step: "totp", factorId: verifiedTotp.id }} />;
+    }
   }
 
   return <LoginForm />;
