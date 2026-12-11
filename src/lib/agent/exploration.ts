@@ -71,15 +71,31 @@ async function visitAndRegister(
   if (existing) {
     const { data: lastSnapshot } = await supabase
       .from("benefactor_source_snapshots")
-      .select("content_hash")
+      .select("id, content_hash")
       .eq("source_id", existing.id)
       .not("content_hash", "is", null)
       .order("fetched_at", { ascending: false })
       .limit(1)
       .maybeSingle();
     if (lastSnapshot?.content_hash === contentHash) {
-      // Ya conocida y sin cambios: se confirma que sigue alcanzable, sin gastar IA,
-      // y no se profundiza mas desde aqui (ya es una pagina hoja con beneficios).
+      // Ya conocida y sin cambios: se confirma que sigue alcanzable, sin gastar IA en
+      // reclasificar, y no se profundiza mas desde aqui (ya es una pagina hoja con
+      // beneficios). EXCEPCION (reconciliacion inicial, DI-TECH-002 v4): esta sub-fuente
+      // nunca se comparo contra el catalogo cargado antes del agente - si no se
+      // extrae/reconcilia aqui tambien, cae sin razon en "no encontrado en la fuente"
+      // (grupo d) solo porque su contenido no cambio. Se reusa lo ya descargado (sin
+      // volver a clasificar, ya se sabe si es PDF o pagina con beneficios) y se referencia
+      // el snapshot existente en vez de crear uno nuevo.
+      if (totals.reconciliation?.active && lastSnapshot.id) {
+        const extraction = existing.is_pdf
+          ? await extractBenefits({ cleanedText: null, documentBytes: fetched.documentBytes, profile })
+          : await extractBenefits({ cleanedText: fetched.cleanedText, documentBytes: null, profile });
+        totals.inputTokens += extraction.inputTokens;
+        totals.outputTokens += extraction.outputTokens;
+        totals.costUsd += extraction.costUsd;
+        exploreBudget.costUsd += extraction.costUsd;
+        await insertBenefitProposals(extraction.benefits, programId, runId, lastSnapshot.id, fetched.rawContentForSnapshot ?? "", totals);
+      }
       return { kind: "ya_mapeada", sourceId: existing.id, links: fetched.links };
     }
   }
@@ -365,8 +381,13 @@ export async function handleExplorableSeed(
   const thresholdMs = FULL_EXPLORE_THRESHOLD_MS[seed.explore_frequency];
   const isFirstTime = !seed.last_explored_at;
   const dueForFull = isFirstTime || Date.now() - new Date(seed.last_explored_at as string).getTime() >= thresholdMs;
+  // Reconciliacion inicial (DI-TECH-002 v4): la incremental solo revisita paginas que
+  // cambiaron de hash esta ronda - si el benefactor todavia tiene beneficios sin
+  // reconciliar, hace falta recorrer TODO el mapa (completa) para darles a todos la
+  // oportunidad de emparejar, no solo a los que cambiaron.
+  const reconciliationNeedsFullPass = Boolean(totals.reconciliation?.active);
 
-  if (dueForFull || !siteMap) {
+  if (dueForFull || !siteMap || reconciliationNeedsFullPass) {
     return exploreFull(seed, seedFetch, programId, runId, profile, totals, seenIdentityKeys, allSources, startedAt);
   }
   await exploreIncremental(seed, programId, runId, profile, totals, seenIdentityKeys, allSources, changedMappedPages, startedAt);
