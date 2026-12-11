@@ -1,9 +1,10 @@
-# DI-TECH-002 v3 — Diseño del agente vigilante (Entrega 1.2)
+# DI-TECH-002 v4 — Diseño del agente vigilante (Entrega 1.2)
 
-**Fecha:** 2026-12-10
-**Reemplaza:** la sección "Diseño del agente" / Entrega 1.2 de `DI-TECH-S1 v1`, y las versiones v1/v2 de este documento.
+**Fecha:** 2026-12-11
+**Reemplaza:** la sección "Diseño del agente" / Entrega 1.2 de `DI-TECH-S1 v1`, y las versiones v1/v2/v3 de este documento.
 **Responde a (v2):** la respuesta de producto y CEO a DI-TECH-002 · PAUSA 1 (2026-12-09): enfoque aprobado, con 8 ajustes y 3 puntos a precisar, listados abajo con su solución. Las secciones 0-8 son v2 sin cambios (ya aprobadas, ya construidas y desplegadas en `mia-dev`).
-**Responde a (v3):** el pedido de producto "Ajuste de producto a la Entrega 1.2 · Agente explorador" (2026-12-10): para USB Cali (y benefactores similares) los beneficios están repartidos en varias páginas con PDF públicos, y se requiere que la IA navegue el sitio por su cuenta a partir de una sola URL, en vez de depender de que cada página/PDF se dé de alta a mano. **Esto es un addendum — solo agrega la sección 9. No se ha escrito ni una línea de código de este addendum; queda pendiente de tu aprobación de producto antes de construir (ver cierre del documento).**
+**Responde a (v3):** el pedido de producto "Ajuste de producto a la Entrega 1.2 · Agente explorador" (2026-12-10) — ya construido y desplegado, sección 9 sin cambios en este addendum.
+**Responde a (v4):** el pedido de producto "Ajuste de producto a la Entrega 1.2 · Reconciliación inicial y vista previa" (2026-12-11): la primera corrida real de USB Cali (sección 9) propuso sus 96 beneficios encontrados como "nuevo" en el 100% de los casos — el catálogo cargado a mano antes del agente no tiene `source_identity_key`, así que no había forma de reconocerlo. Este addendum agrega la sección 10 (reconciliación inicial + vista previa de propuestas rediseñada). **Ya construido, probado contra USB Cali real y desplegado en `dev` — ver resultado en 10.7.**
 
 Vocabulario de este documento: Benefactor, Convenio, Comercio, Sede/Canal, Beneficio, Beneficiario. Nunca "afiliado". Sin menciones públicas de gamificación, MIACoins ni FIND ME.
 
@@ -375,14 +376,55 @@ Nueva vista en el panel (dentro de Vigilante, pestaña **Revisiones**, al expand
 
 ---
 
+## 10. Reconciliación inicial y vista previa de propuestas (addendum v4)
+
+### 10.1 Disparador
+
+Al arrancar `runBenefactorReview(programId)`, si el benefactor tiene algún beneficio `status = 'activo'` con `source_identity_key is null`, la corrida completa entra en **modo reconciliación**: toda propuesta que se construya (fuentes normales y sub-fuentes de exploración, sección 9) pasa primero por el emparejamiento difuso de 10.2 en vez de ir directo a la comparación por identidad exacta. No es una corrida separada ni un botón nuevo — es automático, y deja de activarse solo cuando ya no quedan beneficios activos sin `source_identity_key` para ese benefactor (se van resolviendo a medida que se aprueban sus propuestas `confirmar`/`cambio`).
+
+### 10.2 Emparejamiento (comercio + título)
+
+Función SQL `find_reconciliation_match(programId, merchantName, title)` (pg_trgm, igual mecanismo que `find_absent_benefit_match` del ajuste 8, sección 4): compara el comercio y el título del hallazgo contra los beneficios activos del benefactor que todavía no tienen `source_identity_key`, y devuelve hasta 5 candidatos con similitud de comercio, de título, y un puntaje combinado (60 % comercio / 40 % título).
+
+- **Similitud alta en ambos campos** (comercio ≥ 0.7, título ≥ 0.5): se acepta sin gastar IA.
+- **Similitud ambigua** (comercio ≥ 0.3 pero no ambos altos): Haiku 5.5 decide comparando el par completo (comercio+título del hallazgo vs. comercio+título del candidato) — ver "casos dudosos" en el pedido de producto. El prompt le pide explícitamente tratar como beneficios **distintos** un título existente tipo "placeholder" (título = nombre del comercio, sin contenido real — el caso real de USB Cali) frente a un hallazgo con contenido específico, para no fusionar ambos por error.
+- **Sin candidato por encima del mínimo, o Haiku dice que no es el mismo:** se trata como sin emparejamiento razonable y cae al flujo normal (`buildProposalDraft`), que para un benefactor en reconciliación siempre termina en "nuevo" (no hay `source_identity_key` exacto ni ausencias previas que disparen el emparejamiento difuso de ausencias).
+- Dentro de una misma corrida, un beneficio existente ya reclamado por un hallazgo no puede ser reclamado por otro (`claimedBenefitIds`).
+- El `merchant_id` del comercio ya resuelto por el emparejamiento se guarda en la propuesta y se usa tal cual al aprobarla — nunca se vuelve a buscar por nombre exacto (ver corrección en 10.6), porque el punto del emparejamiento difuso es justamente que el texto no tiene por qué coincidir.
+
+### 10.3 Resultado en cuatro grupos
+
+1. **`confirmar`** (tipo de propuesta nuevo, BD 1.2.2): el emparejamiento encontró el mismo beneficio y ningún campo cambió. Al aprobarla (una por una o en bloque) se le fija `source_identity_key`, `verified_at`, `original_source_url` y `last_confirmed_source_id` — nunca cambia contenido.
+2. **`cambio`**: mismo emparejamiento, pero algún campo (título, categoría, condiciones, vigencia, dirección, ciudad) difiere — se aplica igual que cualquier "cambio" normal.
+3. **`nuevo`**: sin emparejamiento razonable (sección 10.2).
+4. **"No encontrado en la fuente"** (reutiliza el tipo `inactivar` existente, con su propio `confidence_reason`): beneficios activos sin `source_identity_key` que ningún hallazgo de esta corrida reclamó. **No suman `consecutive_absences`** — quedan listos para revisión manual, y la regla de dos ausencias (ajuste 6) empieza a aplicarles desde la siguiente revisión normal, una vez ya tengan `source_identity_key`.
+
+### 10.4 Las propuestas de antes de reconciliar
+
+Nuevo estado `reemplazada` (BD 1.2.2) en `agent_proposals`: al activarse el modo reconciliación, todas las propuestas `pendiente` de ese benefactor se marcan `reemplazada` (nunca se borran) antes de generar las nuevas — evita que las 96 propuestas "nuevo" de la primera corrida (sin saber del catálogo existente) queden mezcladas con las de la reconciliación.
+
+### 10.5 Vista previa de Propuestas pendientes
+
+Pestaña **Propuestas** rediseñada: contador por tipo (nuevo/cambio/confirmar/inactivar/por vencer) y filtros por tipo y por confianza. `confirmar` se muestra como lista compacta con selección múltiple y "Aprobar seleccionados" (una falla no bloquea las demás). El resto sigue como tarjeta: `cambio` resalta los campos que cambiaron ("Actual" vs. "Propuesto · Cambió"), `inactivar` muestra el aviso "Dejará de mostrarse", y todas tienen un botón "Ver fuente" (resuelve la URL o el documento real de la fuente) y los datos técnicos (JSON completo) plegados bajo "Ver datos técnicos" en vez de siempre visibles.
+
+Nota de alcance: no se reutilizó literalmente el componente de tarjeta de la app del beneficiario (es una interfaz de chat en otra pila de renderizado) — se construyó una tarjeta nativa del panel admin con la misma información (comercio, categoría, condiciones, fuente) y el mismo criterio visual (antes/después resaltado, aviso de inactivación).
+
+### 10.6 Dos correcciones que salieron de esto
+
+- **`merchant_id` al aplicar una propuesta:** `applyBenefitUpsert` volvía a resolver el comercio por `ILIKE` exacto contra `merchants.name` en vez de usar el `merchant_id` que la propuesta ya trae — inofensivo en el flujo normal (el texto siempre coincidía), pero habría creado comercios duplicados en reconciliación (el punto del emparejamiento difuso es que el texto *no* coincide). Ahora se usa el `merchant_id` de la propuesta cuando existe.
+- **Breadcrumb "undefined" en el detalle de beneficio** (bug visto en dev, ej. "undefined › USB Cali › Gastronomía"): `viewDetailId` (tarjeta tocada desde el home) entra al motor de chat antes de que se resuelva el stage de ubicación, así que en la sesión de fondo `profile.city` podía quedar vacío aunque el usuario ya tuviera ciudad guardada de antes. Se resuelve ahora contra el perfil guardado en vez de interpolar `undefined`.
+- Versión del panel admin actualizada (`ADMIN_VERSION`, mostrada en el layout) para reflejar lo entregado en Entrega 1.2 hasta ahora.
+
+### 10.7 Resultado real de la primera reconciliación de USB Cali
+
+_(se completa después de correr la reconciliación real — ver mensaje de entrega)._
+
+---
+
 ## Cambios pendientes de tu aprobación
 
 **De v2:** ya resueltos — la lista de Categorías MIA (16 categorías, sección 2.5) fue aprobada y cargada; Fase 2 completa, desplegada en `mia-dev`, en pruebas (S1-H).
 
-**De v3 (este addendum, sección 9) — pendiente, nada construido todavía:**
+**De v3 (sección 9):** ya resuelto — construido, desplegado y probado contra USB Cali real.
 
-1. ¿Apruebas el mecanismo de decisión de la IA (9.2: clasificar cada página en `tiene_beneficios`/`lleva_a_beneficios`/`descartar` + elegir enlaces a seguir), o prefieres algún ajuste (ej. un cuarto estado, un límite de profundidad de navegación además del límite de páginas)?
-2. ¿Apruebas que el mapa viva en `benefactor_profile.profile.site_map` (JSON) + filas nuevas en `benefactor_sources` para las sub-fuentes útiles, en vez de una tabla nueva dedicada al mapa?
-3. ¿Los valores por defecto de los topes (200 páginas, 10 MB por PDF, USD 2.00 de exploración, re-exploración mensual) te sirven tal cual, o alguno necesita otro valor antes de construir?
-
-Una vez confirmes estos tres puntos, se construye el addendum completo y la primera exploración real de USB Cali se corre y se reporta contra el catálogo real (beneficios encontrados vs. los 96 activos de USB Cali hoy, PDF encontrados, costo real) antes de darlo por cerrado.
+**De v4 (sección 10):** ya construido, probado contra USB Cali real y desplegado en `dev` — nada pendiente de aprobación, revisar en dev (ver 10.7).

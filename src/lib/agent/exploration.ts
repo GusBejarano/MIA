@@ -87,6 +87,22 @@ async function visitAndRegister(
       // volver a clasificar, ya se sabe si es PDF o pagina con beneficios) y se referencia
       // el snapshot existente en vez de crear uno nuevo.
       if (totals.reconciliation?.active && lastSnapshot.id) {
+        // Idempotente entre corridas: si una corrida anterior (tope de 13 min, misma
+        // sesion de reconciliacion) ya genero una propuesta pendiente para este mismo
+        // snapshot, no se vuelve a extraer ni a gastar IA - solo se reclama el beneficio
+        // que ya habia emparejado (si alguno), para que el barrido de "no encontrado" al
+        // final de la corrida no lo marque sin razon.
+        const { data: existingProposal } = await supabase
+          .from("agent_proposals")
+          .select("benefit_id")
+          .eq("source_snapshot_id", lastSnapshot.id)
+          .eq("status", "pendiente")
+          .maybeSingle();
+        if (existingProposal) {
+          if (existingProposal.benefit_id) totals.reconciliation.claimedBenefitIds.add(existingProposal.benefit_id as string);
+          return { kind: "ya_mapeada", sourceId: existing.id, links: fetched.links };
+        }
+
         const extraction = existing.is_pdf
           ? await extractBenefits({ cleanedText: null, documentBytes: fetched.documentBytes, profile })
           : await extractBenefits({ cleanedText: fetched.cleanedText, documentBytes: null, profile });

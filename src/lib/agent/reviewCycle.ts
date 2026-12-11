@@ -77,9 +77,14 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
     // source_identity_key todavia no tiene forma de emparejarse por identidad exacta - su
     // proxima revision reconcilia por comercio+titulo en vez de comparar como siempre.
     // Las propuestas pendientes de antes de esta corrida quedan obsoletas (se reemplazan,
-    // nunca se borran) porque todas salieron "nuevo" sin saber del catalogo existente.
+    // nunca se borran) porque todas salieron "nuevo" sin saber del catalogo existente -
+    // pero SOLO las de antes de entrar en reconciliacion: un benefactor grande puede
+    // necesitar varias corridas (tope de 13 min) para reconciliar todo, y la corrida N+1
+    // no debe reemplazar lo que la corrida N (tambien de reconciliacion) ya dejo pendiente,
+    // o se pierde todo el progreso en cada reintento.
     if (await hasUnreconciledBenefits(programId)) {
       await markOldPendingProposalsAsReemplazada(programId);
+      await supabase.from("agent_runs").update({ is_reconciliation: true }).eq("id", runId);
       totals.reconciliation = { active: true, claimedBenefitIds: new Set() };
     }
 
@@ -307,11 +312,20 @@ async function hasUnreconciledBenefits(programId: string): Promise<boolean> {
 }
 
 async function markOldPendingProposalsAsReemplazada(programId: string): Promise<void> {
-  await supabase
-    .from("agent_proposals")
-    .update({ status: "reemplazada" })
+  // Nunca reemplaza propuestas que vienen de una corrida de reconciliacion anterior (ver
+  // comentario en runBenefactorReview) - solo las de antes de entrar en reconciliacion.
+  const { data: reconciliationRuns } = await supabase
+    .from("agent_runs")
+    .select("id")
     .eq("program_id", programId)
-    .eq("status", "pendiente");
+    .eq("is_reconciliation", true);
+  const reconciliationRunIds = (reconciliationRuns ?? []).map((r) => r.id as string);
+
+  let query = supabase.from("agent_proposals").update({ status: "reemplazada" }).eq("program_id", programId).eq("status", "pendiente");
+  if (reconciliationRunIds.length > 0) {
+    query = query.not("run_id", "in", `(${reconciliationRunIds.join(",")})`);
+  }
+  await query;
 }
 
 const RECONCILIATION_COMPARE_FIELDS = ["title", "category", "conditions", "valid_until", "address", "city"] as const;
