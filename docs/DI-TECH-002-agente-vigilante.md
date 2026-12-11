@@ -417,7 +417,26 @@ Nota de alcance: no se reutilizó literalmente el componente de tarjeta de la ap
 
 ### 10.7 Resultado real de la primera reconciliación de USB Cali
 
-_(se completa después de correr la reconciliación real — ver mensaje de entrega)._
+Corrida en `dev` el 2026-12-11 contra los 96 beneficios activos reales de USB Cali (0 con `source_identity_key` al empezar). Resultado final, en propuestas pendientes:
+
+| Grupo | Propuestas pendientes |
+|---|---|
+| `confirmar` | 0 |
+| `cambio` | 1 |
+| `nuevo` | 114 |
+| `inactivar` ("no encontrado en la fuente") | 95 |
+| **Total** | **210** |
+
+Lectura: de los 96 beneficios activos de hoy, 94 son "placeholder" (`title` = nombre del comercio, sin contenido real — ver hallazgo de la Entrega 1.2 inicial) y el sitio real tiene contenido mucho más rico que esos 94 renglones (páginas con varios beneficios por comercio, ej. 8 tipos de beca distintos de la propia USB Cali) — por diseño, Haiku trata un placeholder sin contenido y un hallazgo con contenido real como beneficios **distintos** (sección 10.2), así que casi todo cayó en `nuevo` en vez de fusionarse por error con el placeholder. Al aprobar cada `nuevo`, el placeholder viejo del mismo comercio se inactiva solo (función ya existente, `inactivatePlaceholderDuplicate`). Los 95 `inactivar` son placeholders que ningún hallazgo de esta corrida reclamó todavía — quedan para revisión manual, sin contar como ausencia.
+
+**Costo de la corrida final limpia (completa, sin cortes):** USD 0.6366 (334 441 tokens de entrada, 75 737 de salida). El benefactor es grande (~107 páginas/PDF) y tuvo que reconciliar todo su contenido por primera vez — no es comparable al costo semanal normal (ese sí vuelve a ser casi gratis, el cache de hash sigue aplicando igual que siempre).
+
+**Dos bugs reales encontrados y corregidos durante esta prueba** (los tres commits después del addendum):
+1. El atajo de "página ya mapeada, sin cambios" no le daba ninguna oportunidad de reconciliar a esas sub-fuentes — todo caía en "no encontrado" solo por no haber cambiado de contenido.
+2. Un benefactor grande no reconcilia en una sola corrida (tope de 13 min); sin una marca de "esta corrida ya era de reconciliación", cada reintento volvía a marcar como reemplazadas las propuestas del intento anterior y nunca avanzaba. Se agregó `agent_runs.is_reconciliation` (BD 1.2.3).
+3. El chequeo de "ya se reconcilió esta página" usaba `maybeSingle()`, que falla en silencio cuando una página tiene más de un beneficio (ej. la página de becas) — duplicaba esas páginas en cada reintento. Se corrigió a traer todas las filas.
+
+Las 210 propuestas quedan pendientes de tu revisión en `dev` (pestaña Propuestas).
 
 ---
 
