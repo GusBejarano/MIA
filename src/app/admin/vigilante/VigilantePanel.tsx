@@ -3,6 +3,7 @@
 import { Fragment, useState, useTransition } from "react";
 import {
   approveProposalAction,
+  approveProposalsBulkAction,
   correctAndApproveProposalAction,
   createBenefactorSourceAction,
   explorarDeNuevoAction,
@@ -28,6 +29,14 @@ type Tab = "fuentes" | "revisiones" | "propuestas" | "categorias";
 
 const EDITABLE_FIELDS = ["title", "category", "conditions", "valid_until", "address", "city"] as const;
 
+const PROPOSAL_TYPE_LABELS: Record<string, string> = {
+  nuevo: "Nuevo",
+  cambio: "Cambio",
+  confirmar: "Confirmar",
+  inactivar: "Inactivar",
+  por_vencer: "Por vencer",
+};
+
 export default function VigilantePanel({
   programs,
   sources,
@@ -36,6 +45,7 @@ export default function VigilantePanel({
   categories,
   merchantsEnOtros,
   siteMaps,
+  sourceUrlsBySnapshot,
 }: {
   programs: ProgramRow[];
   sources: SourceRow[];
@@ -44,6 +54,7 @@ export default function VigilantePanel({
   categories: MiaCategoryRow[];
   merchantsEnOtros: MerchantEnOtrosRow[];
   siteMaps: Record<string, SiteMap | null>;
+  sourceUrlsBySnapshot: Record<string, string | null>;
 }) {
   const [tab, setTab] = useState<Tab>("propuestas");
 
@@ -71,7 +82,9 @@ export default function VigilantePanel({
       <div className="py-4">
         {tab === "fuentes" && <FuentesTab programs={programs} sources={sources} />}
         {tab === "revisiones" && <RevisionesTab programs={programs} runs={runs} siteMaps={siteMaps} />}
-        {tab === "propuestas" && <PropuestasTab proposals={proposals} />}
+        {tab === "propuestas" && (
+          <PropuestasTab proposals={proposals} programs={programs} sourceUrlsBySnapshot={sourceUrlsBySnapshot} />
+        )}
         {tab === "categorias" && <CategoriasTab categories={categories} merchants={merchantsEnOtros} />}
       </div>
     </div>
@@ -479,18 +492,156 @@ function SiteMapReport({ siteMap }: { siteMap: SiteMap }) {
   );
 }
 
-function PropuestasTab({ proposals }: { proposals: ProposalRow[] }) {
+function PropuestasTab({
+  proposals,
+  programs,
+  sourceUrlsBySnapshot,
+}: {
+  proposals: ProposalRow[];
+  programs: ProgramRow[];
+  sourceUrlsBySnapshot: Record<string, string | null>;
+}) {
+  const [pending, startTransition] = useTransition();
+  const [typeFilter, setTypeFilter] = useState("todos");
+  const [confidenceFilter, setConfidenceFilter] = useState("todas");
+  const [selectedConfirmar, setSelectedConfirmar] = useState<Set<string>>(new Set());
+  const [bulkError, setBulkError] = useState<string | null>(null);
+
+  function programName(id: string): string {
+    return programs.find((p) => p.id === id)?.name ?? id;
+  }
+
+  const counts = proposals.reduce<Record<string, number>>((acc, p) => {
+    acc[p.proposal_type] = (acc[p.proposal_type] ?? 0) + 1;
+    return acc;
+  }, {});
+
+  const filtered = proposals.filter(
+    (p) => (typeFilter === "todos" || p.proposal_type === typeFilter) && (confidenceFilter === "todas" || p.confidence === confidenceFilter)
+  );
+  const confirmarList = filtered.filter((p) => p.proposal_type === "confirmar");
+  const otherList = filtered.filter((p) => p.proposal_type !== "confirmar");
+
+  function toggleConfirmar(id: string) {
+    setSelectedConfirmar((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function approveSelected() {
+    setBulkError(null);
+    const ids = [...selectedConfirmar];
+    startTransition(() => {
+      approveProposalsBulkAction(ids)
+        .then((results) => {
+          const failed = results.filter((r) => !r.ok);
+          if (failed.length > 0) {
+            setBulkError(`${failed.length} de ${ids.length} no se pudieron aprobar: ${failed.map((f) => f.error).join("; ")}`);
+          }
+          setSelectedConfirmar(new Set());
+        })
+        .catch((err) => setBulkError(err instanceof Error ? err.message : "Error desconocido al aprobar en bloque."));
+    });
+  }
+
   return (
-    <div className="space-y-3 text-sm">
+    <div className="space-y-4 text-sm">
+      <div className="flex flex-wrap items-center gap-3 rounded border border-zinc-200 p-2 text-xs">
+        <span className="font-semibold">
+          {proposals.length} pendientes · Nuevo {counts.nuevo ?? 0} · Cambio {counts.cambio ?? 0} · Confirmar {counts.confirmar ?? 0} · Inactivar{" "}
+          {counts.inactivar ?? 0} · Por vencer {counts.por_vencer ?? 0}
+        </span>
+        <select className="border p-1" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+          <option value="todos">Todos los tipos</option>
+          {Object.entries(PROPOSAL_TYPE_LABELS).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <select className="border p-1" value={confidenceFilter} onChange={(e) => setConfidenceFilter(e.target.value)}>
+          <option value="todas">Toda confianza</option>
+          <option value="alto">Alta</option>
+          <option value="medio">Media</option>
+          <option value="bajo">Baja</option>
+        </select>
+      </div>
+
       {proposals.length === 0 && <p className="text-zinc-500">No hay propuestas pendientes.</p>}
-      {proposals.map((p) => (
-        <ProposalCard key={p.id} proposal={p} />
-      ))}
+
+      {confirmarList.length > 0 && (
+        <section className="space-y-2 rounded border border-zinc-200 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold">Confirmar ({confirmarList.length}) — coinciden con el catálogo existente, sin cambios</h3>
+            <button
+              disabled={pending || selectedConfirmar.size === 0}
+              className="rounded bg-green-700 px-2 py-1 text-xs text-white disabled:opacity-50"
+              onClick={approveSelected}
+            >
+              Aprobar seleccionados ({selectedConfirmar.size})
+            </button>
+          </div>
+          {bulkError && <p className="rounded bg-red-50 p-2 text-xs text-red-700">{bulkError}</p>}
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="text-zinc-500">
+                <th />
+                <th>Comercio</th>
+                <th>Título</th>
+                <th>Benefactor</th>
+                <th>Confianza</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {confirmarList.map((p) => {
+                const data = p.proposed_data as Record<string, unknown>;
+                const sourceUrl = sourceUrlsBySnapshot[p.source_snapshot_id];
+                return (
+                  <tr key={p.id} className="border-t border-zinc-100">
+                    <td>
+                      <input type="checkbox" checked={selectedConfirmar.has(p.id)} onChange={() => toggleConfirmar(p.id)} />
+                    </td>
+                    <td>{String(data.merchantName ?? "-")}</td>
+                    <td>{String(data.title ?? "-")}</td>
+                    <td>{programName(p.program_id)}</td>
+                    <td>{p.confidence}</td>
+                    <td>
+                      {sourceUrl && (
+                        <a className="text-blue-700 underline" href={sourceUrl} target="_blank" rel="noreferrer">
+                          Ver fuente
+                        </a>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      <div className="space-y-3">
+        {otherList.map((p) => (
+          <ProposalCard key={p.id} proposal={p} programName={programName(p.program_id)} sourceUrl={sourceUrlsBySnapshot[p.source_snapshot_id] ?? null} />
+        ))}
+      </div>
     </div>
   );
 }
 
-function ProposalCard({ proposal }: { proposal: ProposalRow }) {
+function ProposalCard({
+  proposal,
+  programName,
+  sourceUrl,
+}: {
+  proposal: ProposalRow;
+  programName: string;
+  sourceUrl: string | null;
+}) {
   const [pending, startTransition] = useTransition();
   const [editing, setEditing] = useState(false);
   const [fields, setFields] = useState<Record<string, string>>(() =>
@@ -500,12 +651,15 @@ function ProposalCard({ proposal }: { proposal: ProposalRow }) {
   const confidenceColor =
     proposal.confidence === "alto" ? "text-green-700" : proposal.confidence === "medio" ? "text-amber-700" : "text-red-700";
 
+  const data = proposal.proposed_data as Record<string, unknown>;
+  const previous = proposal.previous_data as Record<string, unknown> | null;
+  const changedFields = previous ? EDITABLE_FIELDS.filter((f) => String(previous[f] ?? "") !== String(data[f] ?? "")) : [];
+  const canEdit = proposal.proposal_type !== "inactivar" && proposal.proposal_type !== "por_vencer";
+
   function handleCorrectAndApprove() {
-    const corrections = EDITABLE_FIELDS.filter(
-      (f) => fields[f] !== String((proposal.proposed_data as Record<string, unknown>)[f] ?? "")
-    ).map((f) => ({
+    const corrections = EDITABLE_FIELDS.filter((f) => fields[f] !== String(data[f] ?? "")).map((f) => ({
       campo: f,
-      antes: String((proposal.proposed_data as Record<string, unknown>)[f] ?? ""),
+      antes: String(data[f] ?? ""),
       despues: fields[f],
     }));
     const correctedData = { ...proposal.proposed_data, ...fields };
@@ -515,37 +669,79 @@ function ProposalCard({ proposal }: { proposal: ProposalRow }) {
   return (
     <div className="rounded border border-zinc-200 p-3">
       <div className="flex items-center justify-between">
-        <span className="font-semibold uppercase">{proposal.proposal_type}</span>
+        <span className="font-semibold uppercase">{PROPOSAL_TYPE_LABELS[proposal.proposal_type] ?? proposal.proposal_type}</span>
         <span className={confidenceColor}>Confianza: {proposal.confidence}</span>
       </div>
-      <p className="text-xs text-zinc-500">{proposal.confidence_reason}</p>
+      <p className="text-xs text-zinc-500">
+        {programName} · {proposal.confidence_reason}
+      </p>
 
-      <div className="mt-2 grid grid-cols-2 gap-4 text-xs">
-        <div>
-          <p className="font-semibold">Antes</p>
+      {proposal.proposal_type === "inactivar" ? (
+        <div className="mt-2 rounded bg-amber-50 p-2 text-xs text-amber-800">
+          <p className="font-semibold">{String(previous?.title ?? data.title ?? "Este beneficio")}</p>
+          <p>Dejará de mostrarse en MIA.</p>
+        </div>
+      ) : proposal.proposal_type === "por_vencer" ? (
+        <div className="mt-2 rounded bg-blue-50 p-2 text-xs text-blue-800">Vence el {String(data.valid_until ?? "-")}.</div>
+      ) : (
+        <div className="mt-2 grid grid-cols-2 gap-4 text-xs">
+          <div>
+            <p className="font-semibold">Actual</p>
+            {previous ? (
+              <div className="space-y-0.5">
+                {EDITABLE_FIELDS.map((f) => (
+                  <p key={f} className={changedFields.includes(f) ? "bg-amber-100" : ""}>
+                    {f}: {String(previous[f] ?? "-")}
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <p className="text-zinc-400">(no existía)</p>
+            )}
+          </div>
+          <div>
+            <p className="font-semibold">
+              Propuesto{changedFields.length > 0 && <span className="text-amber-700"> · Cambió</span>}
+            </p>
+            {editing ? (
+              <div className="space-y-1">
+                {EDITABLE_FIELDS.map((f) => (
+                  <input
+                    key={f}
+                    className="w-full border p-1"
+                    value={fields[f]}
+                    onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
+                    placeholder={f}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {EDITABLE_FIELDS.map((f) => (
+                  <p key={f} className={changedFields.includes(f) ? "bg-amber-100 font-semibold" : ""}>
+                    {f}: {String(data[f] ?? "-")}
+                  </p>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <details className="mt-2 text-xs">
+        <summary className="cursor-pointer text-blue-700">Ver datos técnicos</summary>
+        <div className="mt-1 grid grid-cols-2 gap-4">
           <pre className="whitespace-pre-wrap text-zinc-600">{JSON.stringify(proposal.previous_data, null, 1)}</pre>
+          <pre className="whitespace-pre-wrap text-zinc-600">{JSON.stringify(proposal.proposed_data, null, 1)}</pre>
         </div>
-        <div>
-          <p className="font-semibold">Propuesto</p>
-          {editing ? (
-            <div className="space-y-1">
-              {EDITABLE_FIELDS.map((f) => (
-                <input
-                  key={f}
-                  className="w-full border p-1"
-                  value={fields[f]}
-                  onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
-                  placeholder={f}
-                />
-              ))}
-            </div>
-          ) : (
-            <pre className="whitespace-pre-wrap text-zinc-600">{JSON.stringify(proposal.proposed_data, null, 1)}</pre>
-          )}
-        </div>
-      </div>
+      </details>
 
-      <div className="mt-2 flex gap-2">
+      <div className="mt-2 flex flex-wrap gap-2">
+        {sourceUrl && (
+          <a className="rounded border px-2 py-1 text-xs text-blue-700 underline" href={sourceUrl} target="_blank" rel="noreferrer">
+            Ver fuente
+          </a>
+        )}
         {!editing && (
           <button
             disabled={pending}
@@ -555,15 +751,16 @@ function ProposalCard({ proposal }: { proposal: ProposalRow }) {
             Aprobar
           </button>
         )}
-        {editing ? (
-          <button disabled={pending} className="rounded bg-blue-700 px-2 py-1 text-xs text-white disabled:opacity-50" onClick={handleCorrectAndApprove}>
-            Guardar y aprobar
-          </button>
-        ) : (
-          <button className="rounded border px-2 py-1 text-xs" onClick={() => setEditing(true)}>
-            Corregir
-          </button>
-        )}
+        {canEdit &&
+          (editing ? (
+            <button disabled={pending} className="rounded bg-blue-700 px-2 py-1 text-xs text-white disabled:opacity-50" onClick={handleCorrectAndApprove}>
+              Guardar y aprobar
+            </button>
+          ) : (
+            <button className="rounded border px-2 py-1 text-xs" onClick={() => setEditing(true)}>
+              Corregir
+            </button>
+          ))}
         <button
           disabled={pending}
           className="rounded border border-red-300 px-2 py-1 text-xs text-red-700 disabled:opacity-50"

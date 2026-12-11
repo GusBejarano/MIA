@@ -907,7 +907,21 @@ export class OnboardingSession {
     // elegir el chip de benefactor), asi que un beneficio llegado por el
     // buscador de negocio (1.3.0) lo dejaba vacio y el breadcrumb salia con
     // un hueco ("Cali ›  › Categoria").
-    const breadcrumb = `${this.profile.city} › ${relation.programName} › ${detail.tag}`;
+    //
+    // Bug visto en dev: "undefined › USB Cali › Gastronomia". viewDetailId
+    // (tarjeta tocada en el home, ver MiaHome.tsx) entra por el intercept de
+    // arriba del switch de handleUserMessage, ANTES de que se resuelva el
+    // stage location_permission - en la sesion de fondo (callMia sin
+    // detectedCity) this.profile.city nunca se llena, aunque el usuario ya
+    // tenga ciudad guardada de una sesion anterior. Se resuelve aqui mismo
+    // contra su perfil guardado en vez de interpolar undefined.
+    let city = this.profile.city;
+    if (!city) {
+      const user = await getOrCreateUser(this.phone);
+      city = user.city ?? "";
+      if (user.city) this.profile.city = user.city;
+    }
+    const breadcrumb = `${city} › ${relation.programName} › ${detail.tag}`;
 
     const ui: DetailSheetMessage = {
       type: "detail_sheet",

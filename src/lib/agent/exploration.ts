@@ -3,7 +3,7 @@ import { classifyPageForExploration, extractBenefits } from "./claudeAgentClient
 import { sha256Hex } from "./hashing";
 import { loadSiteMap, saveSiteMap } from "./profile";
 import { extractSameDomainLinks, fetchPaginaPublica } from "./sourceFetch";
-import { buildProposalDraft, insertProposal, type RunTotals } from "./reviewCycle";
+import { buildOrReconcileProposalDraft, insertProposal, type RunTotals } from "./reviewCycle";
 import { TIME_BUDGET_MS, type BenefactorProfileData, type BenefactorSource, type FetchedSource, type SiteMap } from "./types";
 
 const FULL_EXPLORE_THRESHOLD_MS = { semanal: 7 * 24 * 60 * 60 * 1000, mensual: 30 * 24 * 60 * 60 * 1000 };
@@ -180,7 +180,7 @@ async function insertBenefitProposals(
   totals: RunTotals
 ): Promise<void> {
   for (const extracted of benefits) {
-    const draft = await buildProposalDraft(extracted, programId, snapshotId, sourceContext);
+    const draft = await buildOrReconcileProposalDraft(extracted, programId, snapshotId, sourceContext, totals);
     if (draft.lowConfidenceCostUsd) totals.costUsd += draft.lowConfidenceCostUsd;
     if (draft.lowConfidenceTokens) {
       totals.inputTokens += draft.lowConfidenceTokens.input;

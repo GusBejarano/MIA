@@ -5,7 +5,7 @@ import { recordCorrection } from "./profile";
 type ProposalRow = {
   id: string;
   program_id: string;
-  proposal_type: "nuevo" | "cambio" | "por_vencer" | "inactivar";
+  proposal_type: "nuevo" | "cambio" | "por_vencer" | "inactivar" | "confirmar";
   benefit_id: string | null;
   merchant_id: string | null;
   proposed_data: Record<string, unknown>;
@@ -90,7 +90,12 @@ async function applyBenefitUpsert(
   finalData: Record<string, unknown>,
   sourceId: string
 ): Promise<string> {
-  const merchantId = await resolveMerchantId(proposal.program_id, finalData);
+  // La reconciliacion inicial (DI-TECH-002 v4) ya resolvio el comercio correcto por pg_trgm -
+  // puede no coincidir textualmente con proposed_data.merchantName (esa es justo la razon por
+  // la que hizo falta matching difuso), asi que si la propuesta ya trae merchant_id no se
+  // vuelve a derivar por nombre exacto (resolveMerchantId podria no encontrarlo y crear un
+  // comercio duplicado).
+  const merchantId = proposal.merchant_id ?? (await resolveMerchantId(proposal.program_id, finalData));
 
   const payload = {
     source_program_id: proposal.program_id,
@@ -141,6 +146,23 @@ export async function correctAndApproveProposal(
   }
 }
 
+/** "Aprobar seleccionados" (vista previa, grupo confirmar) - una propuesta que falle no bloquea las demas. */
+export async function approveProposalsInBulk(
+  proposalIds: string[],
+  adminUserId: string
+): Promise<{ id: string; ok: boolean; error?: string }[]> {
+  const results: { id: string; ok: boolean; error?: string }[] = [];
+  for (const id of proposalIds) {
+    try {
+      await approveProposal(id, adminUserId);
+      results.push({ id, ok: true });
+    } catch (err) {
+      results.push({ id, ok: false, error: err instanceof Error ? err.message : "Error desconocido" });
+    }
+  }
+  return results;
+}
+
 export async function rejectProposal(proposalId: string, adminUserId: string): Promise<void> {
   await supabase
     .from("agent_proposals")
@@ -163,7 +185,7 @@ async function applyProposal(
     .single();
   const sourceId = snapshot?.source_id as string;
 
-  if (proposal.proposal_type === "nuevo" || proposal.proposal_type === "cambio") {
+  if (proposal.proposal_type === "nuevo" || proposal.proposal_type === "cambio" || proposal.proposal_type === "confirmar") {
     const benefitId = await applyBenefitUpsert(proposal, finalData, sourceId);
     const originalSourceUrl = await resolveOriginalSourceUrl(benefitId, proposal.source_snapshot_id);
     await supabase.from("benefits").update({ original_source_url: originalSourceUrl }).eq("id", benefitId);

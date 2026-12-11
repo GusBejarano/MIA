@@ -7,6 +7,7 @@ import {
   loadRuns,
   loadSiteMap,
   loadSources,
+  resolveSourceUrlForSnapshot,
 } from "./data";
 import type { SiteMap } from "@/lib/agent/types";
 import VigilantePanel from "./VigilantePanel";
@@ -29,6 +30,12 @@ export default async function VigilantePage() {
   );
   const siteMaps: Record<string, SiteMap | null> = Object.fromEntries(siteMapEntries);
 
+  const snapshotIds = [...new Set(proposals.map((p) => p.source_snapshot_id))];
+  const sourceUrlEntries = await Promise.all(
+    snapshotIds.map(async (snapshotId) => [snapshotId, await resolveSourceUrlForSnapshot(snapshotId)] as const)
+  );
+  const sourceUrlsBySnapshot: Record<string, string | null> = Object.fromEntries(sourceUrlEntries);
+
   return (
     <div className="p-4">
       <h1 className="mb-4 text-lg font-bold">Agente vigilante</h1>
@@ -40,6 +47,7 @@ export default async function VigilantePage() {
         categories={categories}
         merchantsEnOtros={merchantsEnOtros}
         siteMaps={siteMaps}
+        sourceUrlsBySnapshot={sourceUrlsBySnapshot}
       />
     </div>
   );

@@ -77,7 +77,7 @@ export type ExtractedBenefit = {
   merchantImageUrl: string | null;
 };
 
-export type ProposalType = "nuevo" | "cambio" | "por_vencer" | "inactivar";
+export type ProposalType = "nuevo" | "cambio" | "por_vencer" | "inactivar" | "confirmar";
 export type Confidence = "alto" | "medio" | "bajo";
 
 export type ProposalDraft = {

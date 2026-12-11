@@ -244,6 +244,55 @@ export async function classifyPageForExploration(input: {
   return { ...result, inputTokens, outputTokens, costUsd: estimateCost(EXTRACTION_MODEL, inputTokens, outputTokens) };
 }
 
+const RECONCILIATION_TIEBREAK_INSTRUCTIONS = `Eres un asistente que ayuda a reconciliar el catalogo de beneficios de MIA con lo que un agente acaba de encontrar en la fuente de un benefactor.
+
+Un beneficio recien encontrado en la fuente podria ser el MISMO que uno que ya existe en el catalogo (solo cambio de redaccion), o podria ser uno DISTINTO del mismo comercio (un comercio puede tener varios beneficios).
+
+Ojo: algunos catalogos viejos tienen beneficios "placeholder" sin contenido real, donde el titulo existente es literalmente el nombre del comercio (sin descripcion ni condiciones). Si el beneficio existente es asi y lo encontrado en la fuente SI tiene contenido real y especifico, trata eso como un beneficio DISTINTO (isMatch: false) - no como el mismo texto reformulado.
+
+Responde SOLO con un objeto JSON (sin texto antes ni despues, sin bloque de markdown): {"isMatch": boolean, "reason": "explicacion breve en español, maximo 20 palabras"}`;
+
+/** Segunda opinion para reconciliar un hallazgo contra un candidato de similitud ambigua (DI-TECH-002 v4, "Reconciliacion inicial"). */
+export async function reconciliationTieBreak(input: {
+  extractedMerchant: string;
+  extractedTitle: string;
+  candidateMerchant: string;
+  candidateTitle: string;
+}): Promise<{ isMatch: boolean; reason: string; inputTokens: number; outputTokens: number; costUsd: number }> {
+  const prompt = `${RECONCILIATION_TIEBREAK_INSTRUCTIONS}
+
+Encontrado en la fuente ahora:
+- Comercio: "${input.extractedMerchant}"
+- Titulo: "${input.extractedTitle}"
+
+Ya existe en el catalogo:
+- Comercio: "${input.candidateMerchant}"
+- Titulo: "${input.candidateTitle}"
+
+¿Es el mismo beneficio?`;
+
+  const response = await client.messages.create({
+    model: EXTRACTION_MODEL,
+    max_tokens: 300,
+    messages: [{ role: "user", content: prompt }],
+  });
+
+  const textBlock = response.content.find((b) => b.type === "text");
+  const rawText = textBlock && "text" in textBlock ? textBlock.text : "{}";
+
+  let result: { isMatch: boolean; reason: string };
+  try {
+    const cleaned = rawText.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+    result = JSON.parse(cleaned);
+  } catch {
+    result = { isMatch: false, reason: "No se pudo interpretar la comparacion - se trata como beneficio distinto por seguridad." };
+  }
+
+  const inputTokens = response.usage.input_tokens;
+  const outputTokens = response.usage.output_tokens;
+  return { ...result, inputTokens, outputTokens, costUsd: estimateCost(EXTRACTION_MODEL, inputTokens, outputTokens) };
+}
+
 /** Resume el perfil del benefactor incorporando correcciones nuevas (Sonnet 5.5, llamada poco frecuente). */
 export async function resummarizeProfile(input: {
   currentNotes: string;

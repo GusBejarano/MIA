@@ -50,7 +50,7 @@ export type RunRow = {
 export type ProposalRow = {
   id: string;
   program_id: string;
-  proposal_type: "nuevo" | "cambio" | "por_vencer" | "inactivar";
+  proposal_type: "nuevo" | "cambio" | "por_vencer" | "inactivar" | "confirmar";
   benefit_id: string | null;
   merchant_id: string | null;
   proposed_data: Record<string, unknown>;

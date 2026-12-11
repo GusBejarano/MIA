@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { requireAdminRole } from "@/lib/admin/guards";
 import { supabase } from "@/lib/mia/supabaseClient";
-import { approveProposal, correctAndApproveProposal, rejectProposal } from "@/lib/agent/proposalActions";
+import { approveProposal, approveProposalsInBulk, correctAndApproveProposal, rejectProposal } from "@/lib/agent/proposalActions";
 import { runBenefactorReview } from "@/lib/agent/reviewCycle";
 
 async function triggerBackgroundWorker(
@@ -51,6 +51,15 @@ export async function approveProposalAction(proposalId: string): Promise<void> {
   const admin = await requireAdminRole();
   await approveProposal(proposalId, admin.id);
   revalidatePath("/admin/vigilante");
+}
+
+export async function approveProposalsBulkAction(
+  proposalIds: string[]
+): Promise<{ id: string; ok: boolean; error?: string }[]> {
+  const admin = await requireAdminRole();
+  const results = await approveProposalsInBulk(proposalIds, admin.id);
+  revalidatePath("/admin/vigilante");
+  return results;
 }
 
 export async function correctAndApproveProposalAction(
