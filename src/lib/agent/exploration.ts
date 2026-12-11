@@ -92,14 +92,19 @@ async function visitAndRegister(
         // snapshot, no se vuelve a extraer ni a gastar IA - solo se reclama el beneficio
         // que ya habia emparejado (si alguno), para que el barrido de "no encontrado" al
         // final de la corrida no lo marque sin razon.
-        const { data: existingProposal } = await supabase
+        // Una sola pagina/PDF puede tener varios beneficios (ej. una pagina de becas con 8
+        // becas distintas) - varias filas comparten el mismo source_snapshot_id, asi que
+        // esto NO puede usar maybeSingle() (revienta con "multiple rows" y el error
+        // ignorado se leia como "no existe" - duplicaba cada becas en cada reintento).
+        const { data: existingProposals } = await supabase
           .from("agent_proposals")
           .select("benefit_id")
           .eq("source_snapshot_id", lastSnapshot.id)
-          .eq("status", "pendiente")
-          .maybeSingle();
-        if (existingProposal) {
-          if (existingProposal.benefit_id) totals.reconciliation.claimedBenefitIds.add(existingProposal.benefit_id as string);
+          .eq("status", "pendiente");
+        if (existingProposals && existingProposals.length > 0) {
+          for (const p of existingProposals) {
+            if (p.benefit_id) totals.reconciliation.claimedBenefitIds.add(p.benefit_id as string);
+          }
           return { kind: "ya_mapeada", sourceId: existing.id, links: fetched.links };
         }
 
