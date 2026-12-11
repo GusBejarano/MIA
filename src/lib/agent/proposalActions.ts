@@ -66,6 +66,25 @@ async function resolveMerchantId(programId: string, data: Record<string, unknown
   return created.id as string;
 }
 
+/**
+ * Catalogos cargados antes del agente vigilante a veces tienen beneficios "placeholder"
+ * sin contenido real (title = nombre del comercio, ej. USB Cali: 94 de 96 activos hoy).
+ * Al aprobar un "nuevo" con contenido real para ese mismo comercio, el placeholder viejo
+ * se inactiva (nunca se borra) para no dejarlo duplicado en el catalogo.
+ */
+async function inactivatePlaceholderDuplicate(merchantId: string, newBenefitId: string): Promise<void> {
+  const { data: merchant } = await supabase.from("merchants").select("name").eq("id", merchantId).maybeSingle();
+  if (!merchant) return;
+
+  await supabase
+    .from("benefits")
+    .update({ status: "inactivo" })
+    .eq("merchant_id", merchantId)
+    .eq("status", "activo")
+    .eq("title", merchant.name)
+    .neq("id", newBenefitId);
+}
+
 async function applyBenefitUpsert(
   proposal: ProposalRow,
   finalData: Record<string, unknown>,
@@ -93,6 +112,7 @@ async function applyBenefitUpsert(
   if (proposal.proposal_type === "nuevo") {
     const { data: created, error } = await supabase.from("benefits").insert(payload).select("id").single();
     if (error || !created) throw new Error(`No se pudo crear el beneficio: ${error?.message}`);
+    await inactivatePlaceholderDuplicate(merchantId, created.id as string);
     return created.id as string;
   }
 
