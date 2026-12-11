@@ -173,26 +173,46 @@ Se te da el texto limpio de UNA pagina y la lista de enlaces (mismo dominio) que
 
 Reglas:
 - "tiene_beneficios": la pagina en si describe uno o mas beneficios/descuentos concretos (un comercio, una condicion, etc.).
-- "lleva_a_beneficios": la pagina no tiene beneficios ella misma, pero es razonable seguir explorando desde aqui (ej. un indice de categorias, un menu de "Convenios", un listado de aliados). Devuelve en "linksToFollow" solo los enlaces de la lista dada que valen la pena seguir, cada uno con una razon breve. Ignora enlaces claramente ajenos (politica de privacidad, redes sociales, "contactanos", paginacion de navegacion general del sitio que no tenga relacion).
-- "descartar": la pagina no tiene relacion con beneficios (noticias, admisiones, prensa, trabaja con nosotros, contacto, etc.) y no vale la pena seguir ningun enlace desde aqui. Da un "discardReason" breve.
+- "lleva_a_beneficios": la pagina no tiene beneficios ella misma, pero es razonable seguir explorando desde aqui (ej. un indice de categorias, un menu de "Convenios", un listado de aliados). Devuelve en "linksToFollow" solo los enlaces de la lista dada que valen la pena seguir, cada uno con una razon de MAXIMO 6 PALABRAS (critico: si hay muchos enlaces, se te acaba el espacio de respuesta - prioriza listar todos los enlaces relevantes con razones muy cortas antes que pocos con razones largas). Ignora enlaces claramente ajenos (politica de privacidad, redes sociales, "contactanos", paginacion de navegacion general del sitio que no tenga relacion).
+- "descartar": la pagina no tiene relacion con beneficios (noticias, admisiones, prensa, trabaja con nosotros, contacto, etc.) y no vale la pena seguir ningun enlace desde aqui. Da un "discardReason" de maximo 6 palabras.
 - Nunca inventes URLs que no esten en la lista de enlaces dada.`;
+
+/** Si el JSON llego truncado (se acabo max_tokens), rescata lo que se pueda en vez de descartar todo. */
+function salvageTruncatedExploration(text: string): { classification: PageClassification; discardReason: string | null; linksToFollow: { url: string; reason: string }[] } {
+  const classificationMatch = text.match(/"classification"\s*:\s*"(tiene_beneficios|lleva_a_beneficios|descartar)"/);
+  const classification: PageClassification = (classificationMatch?.[1] as PageClassification) ?? "descartar";
+  const discardReasonMatch = text.match(/"discardReason"\s*:\s*"([^"]*)"/);
+  const linksToFollow: { url: string; reason: string }[] = [];
+  const linkObjectRegex = /\{\s*"url"\s*:\s*"([^"]+)"\s*,\s*"reason"\s*:\s*"([^"]*)"\s*\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = linkObjectRegex.exec(text)) !== null) {
+    linksToFollow.push({ url: m[1], reason: m[2] });
+  }
+  return { classification, discardReason: discardReasonMatch?.[1] ?? null, linksToFollow };
+}
 
 function parseExplorationJson(text: string): { classification: PageClassification; discardReason: string | null; linksToFollow: { url: string; reason: string }[] } {
   const cleaned = text.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
-  const parsed = JSON.parse(cleaned) as Partial<{
-    classification: PageClassification;
-    discardReason: string | null;
-    linksToFollow: { url: string; reason: string }[];
-  }>;
-  const classification: PageClassification =
-    parsed.classification === "tiene_beneficios" || parsed.classification === "lleva_a_beneficios" || parsed.classification === "descartar"
-      ? parsed.classification
-      : "descartar";
-  return {
-    classification,
-    discardReason: parsed.discardReason ?? null,
-    linksToFollow: Array.isArray(parsed.linksToFollow) ? parsed.linksToFollow : [],
-  };
+  try {
+    const parsed = JSON.parse(cleaned) as Partial<{
+      classification: PageClassification;
+      discardReason: string | null;
+      linksToFollow: { url: string; reason: string }[];
+    }>;
+    const classification: PageClassification =
+      parsed.classification === "tiene_beneficios" || parsed.classification === "lleva_a_beneficios" || parsed.classification === "descartar"
+        ? parsed.classification
+        : "descartar";
+    return {
+      classification,
+      discardReason: parsed.discardReason ?? null,
+      linksToFollow: Array.isArray(parsed.linksToFollow) ? parsed.linksToFollow : [],
+    };
+  } catch {
+    // Respuesta truncada (max_tokens) o con texto extra - se rescata con regex en vez
+    // de perder toda la pagina (ver DI-TECH-002 v3, salvageTruncatedExploration).
+    return salvageTruncatedExploration(cleaned);
+  }
 }
 
 /** Clasifica una pagina durante una exploracion guiada por IA (DI-TECH-002 v3, seccion 9.2). */
@@ -205,7 +225,7 @@ export async function classifyPageForExploration(input: {
 
   const response = await client.messages.create({
     model: EXTRACTION_MODEL,
-    max_tokens: 2000,
+    max_tokens: 8000,
     messages: [{ role: "user", content: prompt }],
   });
 
