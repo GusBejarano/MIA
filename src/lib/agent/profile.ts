@@ -1,6 +1,6 @@
 import { supabase } from "../mia/supabaseClient";
 import { resummarizeProfile } from "./claudeAgentClient";
-import { CORRECTION_EXAMPLES_MAX, type BenefactorProfileData } from "./types";
+import { CORRECTION_EXAMPLES_MAX, type BenefactorProfileData, type SiteMap } from "./types";
 
 const EMPTY_PROFILE: BenefactorProfileData = { extraction_notes: "", known_patterns: {}, correction_examples: [] };
 const RESUMMARIZE_EVERY_N_CORRECTIONS = 5;
@@ -17,7 +17,25 @@ export async function loadBenefactorProfile(programId: string): Promise<Benefact
     extraction_notes: profile.extraction_notes ?? "",
     known_patterns: profile.known_patterns ?? {},
     correction_examples: profile.correction_examples ?? [],
+    site_map: profile.site_map,
   };
+}
+
+/** Lee site_map (seccion 9.3) sin pasar por el tipo angosto de loadBenefactorProfile. */
+export async function loadSiteMap(programId: string): Promise<SiteMap | null> {
+  const profile = await loadBenefactorProfile(programId);
+  return profile.site_map ?? null;
+}
+
+/** Guarda site_map preservando el resto del perfil (extraction_notes, correction_examples, etc.). */
+export async function saveSiteMap(programId: string, siteMap: SiteMap): Promise<void> {
+  const current = await loadBenefactorProfile(programId);
+  const updated: BenefactorProfileData = { ...current, site_map: siteMap };
+  const version = await currentVersion(programId);
+  await supabase.from("benefactor_profile").upsert(
+    { program_id: programId, profile: updated, version: Math.max(version, 1), updated_at: new Date().toISOString() },
+    { onConflict: "program_id" }
+  );
 }
 
 async function currentVersion(programId: string): Promise<number> {

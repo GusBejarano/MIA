@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { BenefactorProfileData, ExtractedBenefit } from "./types";
+import type { BenefactorProfileData, ExplorationClassificationResult, ExtractedBenefit, PageClassification } from "./types";
 
 // Mismo ANTHROPIC_API_KEY que src/lib/mia/claudeClient.ts en desarrollo (llave
 // "mia-dev"). En produccion, el agente vigilante debe usar una llave nueva y
@@ -160,6 +160,68 @@ Responde SOLO con un objeto JSON (sin texto adicional): {"confidence": "alto"|"m
   const inputTokens = response.usage.input_tokens;
   const outputTokens = response.usage.output_tokens;
   return { ...result, inputTokens, outputTokens, costUsd: estimateCost(VALIDATION_MODEL, inputTokens, outputTokens) };
+}
+
+const EXPLORATION_INSTRUCTIONS = `Eres un asistente que ayuda a un agente a navegar el sitio web de un benefactor (caja de compensacion, universidad, empresa) para encontrar paginas con beneficios/descuentos para sus afiliados, igual que lo haria una persona explorando el sitio con criterio.
+
+Se te da el texto limpio de UNA pagina y la lista de enlaces (mismo dominio) que contiene. Responde SOLO con un objeto JSON (sin texto antes ni despues, sin bloque de markdown):
+{
+  "classification": "tiene_beneficios" | "lleva_a_beneficios" | "descartar",
+  "discardReason": string | null,
+  "linksToFollow": [{ "url": string, "reason": string }]
+}
+
+Reglas:
+- "tiene_beneficios": la pagina en si describe uno o mas beneficios/descuentos concretos (un comercio, una condicion, etc.).
+- "lleva_a_beneficios": la pagina no tiene beneficios ella misma, pero es razonable seguir explorando desde aqui (ej. un indice de categorias, un menu de "Convenios", un listado de aliados). Devuelve en "linksToFollow" solo los enlaces de la lista dada que valen la pena seguir, cada uno con una razon breve. Ignora enlaces claramente ajenos (politica de privacidad, redes sociales, "contactanos", paginacion de navegacion general del sitio que no tenga relacion).
+- "descartar": la pagina no tiene relacion con beneficios (noticias, admisiones, prensa, trabaja con nosotros, contacto, etc.) y no vale la pena seguir ningun enlace desde aqui. Da un "discardReason" breve.
+- Nunca inventes URLs que no esten en la lista de enlaces dada.`;
+
+function parseExplorationJson(text: string): { classification: PageClassification; discardReason: string | null; linksToFollow: { url: string; reason: string }[] } {
+  const cleaned = text.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  const parsed = JSON.parse(cleaned) as Partial<{
+    classification: PageClassification;
+    discardReason: string | null;
+    linksToFollow: { url: string; reason: string }[];
+  }>;
+  const classification: PageClassification =
+    parsed.classification === "tiene_beneficios" || parsed.classification === "lleva_a_beneficios" || parsed.classification === "descartar"
+      ? parsed.classification
+      : "descartar";
+  return {
+    classification,
+    discardReason: parsed.discardReason ?? null,
+    linksToFollow: Array.isArray(parsed.linksToFollow) ? parsed.linksToFollow : [],
+  };
+}
+
+/** Clasifica una pagina durante una exploracion guiada por IA (DI-TECH-002 v3, seccion 9.2). */
+export async function classifyPageForExploration(input: {
+  cleanedText: string;
+  links: { url: string; anchorText: string }[];
+}): Promise<ExplorationClassificationResult> {
+  const linksText = input.links.map((l) => `- ${l.url} (texto: "${l.anchorText}")`).join("\n") || "(sin enlaces en esta pagina)";
+  const prompt = `${EXPLORATION_INSTRUCTIONS}\n\nTexto de la pagina:\n${input.cleanedText.slice(0, 8000)}\n\nEnlaces encontrados en la pagina:\n${linksText}`;
+
+  const response = await client.messages.create({
+    model: EXTRACTION_MODEL,
+    max_tokens: 2000,
+    messages: [{ role: "user", content: prompt }],
+  });
+
+  const textBlock = response.content.find((b) => b.type === "text");
+  const rawText = textBlock && "text" in textBlock ? textBlock.text : "{}";
+
+  let result: { classification: PageClassification; discardReason: string | null; linksToFollow: { url: string; reason: string }[] };
+  try {
+    result = parseExplorationJson(rawText);
+  } catch {
+    result = { classification: "descartar", discardReason: "Respuesta no interpretable - se descarta por seguridad.", linksToFollow: [] };
+  }
+
+  const inputTokens = response.usage.input_tokens;
+  const outputTokens = response.usage.output_tokens;
+  return { ...result, inputTokens, outputTokens, costUsd: estimateCost(EXTRACTION_MODEL, inputTokens, outputTokens) };
 }
 
 /** Resume el perfil del benefactor incorporando correcciones nuevas (Sonnet 5.5, llamada poco frecuente). */

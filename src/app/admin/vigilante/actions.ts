@@ -76,6 +76,7 @@ export async function createBenefactorSourceAction(input: {
   storagePath: string | null;
   isPublic: boolean;
   label: string | null;
+  explore?: boolean;
 }): Promise<void> {
   await requireAdminRole();
   const { error } = await supabase.from("benefactor_sources").insert({
@@ -85,9 +86,48 @@ export async function createBenefactorSourceAction(input: {
     storage_path: input.storagePath,
     is_public: input.isPublic,
     label: input.label,
+    explore: input.mechanism === "pagina_publica" ? Boolean(input.explore) : false,
   });
   if (error) throw new Error(`No se pudo crear la fuente: ${error.message}`);
   revalidatePath("/admin/vigilante");
+}
+
+export async function updateExploreSettingsAction(
+  sourceId: string,
+  settings: {
+    explore: boolean;
+    exploreMaxPages: number;
+    exploreMaxPdfMb: number;
+    explorePauseMs: number;
+    exploreCostCapUsd: number;
+    exploreFrequency: "semanal" | "mensual";
+  }
+): Promise<void> {
+  await requireAdminRole();
+  await supabase
+    .from("benefactor_sources")
+    .update({
+      explore: settings.explore,
+      explore_max_pages: settings.exploreMaxPages,
+      explore_max_pdf_mb: settings.exploreMaxPdfMb,
+      explore_pause_ms: settings.explorePauseMs,
+      explore_cost_cap_usd: settings.exploreCostCapUsd,
+      explore_frequency: settings.exploreFrequency,
+    })
+    .eq("id", sourceId);
+  revalidatePath("/admin/vigilante");
+}
+
+/** Fuerza una re-exploracion completa (seccion 9.4), ignorando explore_frequency/last_explored_at. */
+export async function explorarDeNuevoAction(
+  sourceId: string,
+  programId: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  await requireAdminRole();
+  await supabase.from("benefactor_sources").update({ last_explored_at: null }).eq("id", sourceId);
+  const result = await triggerBackgroundWorker(programId, "manual");
+  revalidatePath("/admin/vigilante");
+  return result;
 }
 
 export async function toggleSourceActiveAction(sourceId: string, isActive: boolean): Promise<void> {

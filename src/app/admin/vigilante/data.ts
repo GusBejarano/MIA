@@ -1,4 +1,6 @@
 import { supabase } from "@/lib/mia/supabaseClient";
+import { loadSiteMap as loadSiteMapFromProfile } from "@/lib/agent/profile";
+import type { SiteMap } from "@/lib/agent/types";
 
 export type ProgramRow = {
   id: string;
@@ -17,6 +19,16 @@ export type SourceRow = {
   is_public: boolean;
   label: string | null;
   is_active: boolean;
+  explore: boolean;
+  parent_source_id: string | null;
+  discovered_via_url: string | null;
+  is_pdf: boolean;
+  explore_max_pages: number;
+  explore_max_pdf_mb: number;
+  explore_pause_ms: number;
+  explore_cost_cap_usd: number;
+  explore_frequency: "semanal" | "mensual";
+  last_explored_at: string | null;
 };
 
 export type RunRow = {
@@ -105,6 +117,10 @@ export async function loadMerchantsEnOtros(): Promise<MerchantEnOtrosRow[]> {
     .is("merged_into", null)
     .order("name");
   return (data ?? []) as MerchantEnOtrosRow[];
+}
+
+export async function loadSiteMap(programId: string): Promise<SiteMap | null> {
+  return loadSiteMapFromProfile(programId);
 }
 
 export async function resolveSourceUrlForSnapshot(sourceSnapshotId: string): Promise<string | null> {

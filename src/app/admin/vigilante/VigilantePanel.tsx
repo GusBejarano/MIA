@@ -5,10 +5,12 @@ import {
   approveProposalAction,
   correctAndApproveProposalAction,
   createBenefactorSourceAction,
+  explorarDeNuevoAction,
   rejectProposalAction,
   reclassifyMerchantCategoryAction,
   toggleSourceActiveAction,
   triggerManualReviewAction,
+  updateExploreSettingsAction,
   updateReviewFrequencyAction,
   uploadDocumentoCargadoAction,
 } from "./actions";
@@ -20,6 +22,7 @@ import type {
   RunRow,
   SourceRow,
 } from "./data";
+import type { SiteMap } from "@/lib/agent/types";
 
 type Tab = "fuentes" | "revisiones" | "propuestas" | "categorias";
 
@@ -32,6 +35,7 @@ export default function VigilantePanel({
   proposals,
   categories,
   merchantsEnOtros,
+  siteMaps,
 }: {
   programs: ProgramRow[];
   sources: SourceRow[];
@@ -39,6 +43,7 @@ export default function VigilantePanel({
   proposals: ProposalRow[];
   categories: MiaCategoryRow[];
   merchantsEnOtros: MerchantEnOtrosRow[];
+  siteMaps: Record<string, SiteMap | null>;
 }) {
   const [tab, setTab] = useState<Tab>("propuestas");
 
@@ -65,7 +70,7 @@ export default function VigilantePanel({
 
       <div className="py-4">
         {tab === "fuentes" && <FuentesTab programs={programs} sources={sources} />}
-        {tab === "revisiones" && <RevisionesTab programs={programs} runs={runs} />}
+        {tab === "revisiones" && <RevisionesTab programs={programs} runs={runs} siteMaps={siteMaps} />}
         {tab === "propuestas" && <PropuestasTab proposals={proposals} />}
         {tab === "categorias" && <CategoriasTab categories={categories} merchants={merchantsEnOtros} />}
       </div>
@@ -81,6 +86,11 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
   const [label, setLabel] = useState("");
   const [isPublic, setIsPublic] = useState(false);
   const [file, setFile] = useState<File | null>(null);
+  const [explore, setExplore] = useState(false);
+  const [exploreError, setExploreError] = useState<string | null>(null);
+  const [expandedSeedId, setExpandedSeedId] = useState<string | null>(null);
+
+  const topLevelSources = sources.filter((s) => !s.parent_source_id);
 
   async function handleSubmit() {
     let storagePath: string | null = null;
@@ -98,10 +108,23 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
       storagePath,
       isPublic: mechanism === "documento_cargado" ? isPublic : true,
       label: label || null,
+      explore: mechanism === "pagina_publica" ? explore : false,
     });
     setUrl("");
     setLabel("");
     setFile(null);
+    setExplore(false);
+  }
+
+  function explorarDeNuevo(sourceId: string, sourceProgramId: string) {
+    setExploreError(null);
+    startTransition(() => {
+      explorarDeNuevoAction(sourceId, sourceProgramId)
+        .then((result) => {
+          if (!result.ok) setExploreError(result.error);
+        })
+        .catch((err) => setExploreError(err instanceof Error ? err.message : "Error desconocido."));
+    });
   }
 
   return (
@@ -124,7 +147,13 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
           <option value="documento_cargado">Documento cargado</option>
         </select>
         {mechanism === "pagina_publica" ? (
-          <input className="w-full border p-1" placeholder="https://..." value={url} onChange={(e) => setUrl(e.target.value)} />
+          <>
+            <input className="w-full border p-1" placeholder="https://..." value={url} onChange={(e) => setUrl(e.target.value)} />
+            <label className="flex items-center gap-1 text-xs">
+              <input type="checkbox" checked={explore} onChange={(e) => setExplore(e.target.checked)} />
+              Semilla de exploración (la IA navega el sitio desde esta URL - sección 9, DI-TECH-002 v3)
+            </label>
+          </>
         ) : (
           <div className="flex items-center gap-2">
             <input type="file" accept="application/pdf" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
@@ -146,6 +175,7 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
 
       <section className="space-y-2">
         <h3 className="font-semibold">Fuentes existentes</h3>
+        {exploreError && <p className="rounded bg-red-50 p-2 text-xs text-red-700">{exploreError}</p>}
         <table className="w-full text-left">
           <thead>
             <tr className="text-xs text-zinc-500">
@@ -155,28 +185,106 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
               <th>Etiqueta</th>
               <th>Pública</th>
               <th>Activa</th>
+              <th>Exploración</th>
               <th />
             </tr>
           </thead>
           <tbody>
-            {sources.map((s) => (
-              <tr key={s.id} className="border-t border-zinc-100">
-                <td>{programs.find((p) => p.id === s.program_id)?.name ?? s.program_id}</td>
-                <td>{s.mechanism}</td>
-                <td>{s.url ?? "-"}</td>
-                <td>{s.label ?? "-"}</td>
-                <td>{s.mechanism === "documento_cargado" ? (s.is_public ? "Sí" : "No") : "—"}</td>
-                <td>{s.is_active ? "Sí" : "No"}</td>
-                <td>
-                  <button
-                    className="text-xs text-blue-700 underline"
-                    onClick={() => startTransition(() => toggleSourceActiveAction(s.id, !s.is_active))}
-                  >
-                    {s.is_active ? "Inactivar" : "Activar"}
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {topLevelSources.map((s) => {
+              const children = sources.filter((c) => c.parent_source_id === s.id);
+              return (
+                <Fragment key={s.id}>
+                  <tr className="border-t border-zinc-100">
+                    <td>{programs.find((p) => p.id === s.program_id)?.name ?? s.program_id}</td>
+                    <td>{s.mechanism}</td>
+                    <td>{s.url ?? "-"}</td>
+                    <td>{s.label ?? "-"}</td>
+                    <td>{s.mechanism === "documento_cargado" ? (s.is_public ? "Sí" : "No") : "—"}</td>
+                    <td>{s.is_active ? "Sí" : "No"}</td>
+                    <td>
+                      {s.explore ? (
+                        <>
+                          Semilla · {children.length} sub-fuentes
+                          {s.last_explored_at && ` · explorada ${new Date(s.last_explored_at).toLocaleDateString("es-CO")}`}
+                          {children.length > 0 && (
+                            <>
+                              {" "}
+                              <button className="text-blue-700 underline" onClick={() => setExpandedSeedId(expandedSeedId === s.id ? null : s.id)}>
+                                {expandedSeedId === s.id ? "ocultar" : "ver"}
+                              </button>
+                            </>
+                          )}
+                        </>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td className="space-x-2">
+                      <button
+                        className="text-xs text-blue-700 underline"
+                        onClick={() => startTransition(() => toggleSourceActiveAction(s.id, !s.is_active))}
+                      >
+                        {s.is_active ? "Inactivar" : "Activar"}
+                      </button>
+                      {s.mechanism === "pagina_publica" && (
+                        <button
+                          className="text-xs text-blue-700 underline"
+                          onClick={() =>
+                            startTransition(() =>
+                              updateExploreSettingsAction(s.id, {
+                                explore: !s.explore,
+                                exploreMaxPages: s.explore_max_pages,
+                                exploreMaxPdfMb: s.explore_max_pdf_mb,
+                                explorePauseMs: s.explore_pause_ms,
+                                exploreCostCapUsd: s.explore_cost_cap_usd,
+                                exploreFrequency: s.explore_frequency,
+                              })
+                            )
+                          }
+                        >
+                          {s.explore ? "Quitar semilla" : "Convertir en semilla"}
+                        </button>
+                      )}
+                      {s.explore && (
+                        <button
+                          disabled={pending}
+                          className="text-xs text-blue-700 underline disabled:opacity-50"
+                          onClick={() => explorarDeNuevo(s.id, s.program_id)}
+                        >
+                          Explorar de nuevo
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                  {expandedSeedId === s.id && (
+                    <tr className="border-t border-zinc-100 bg-zinc-50">
+                      <td colSpan={8} className="p-2">
+                        <table className="w-full text-left text-xs">
+                          <thead>
+                            <tr className="text-zinc-500">
+                              <th>URL</th>
+                              <th>Tipo</th>
+                              <th>Descubierta vía</th>
+                              <th>Activa</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {children.map((c) => (
+                              <tr key={c.id} className="border-t border-zinc-200">
+                                <td>{c.url}</td>
+                                <td>{c.is_pdf ? "PDF" : "página"}</td>
+                                <td>{c.discovered_via_url ?? "-"}</td>
+                                <td>{c.is_active ? "Sí" : "No"}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
       </section>
@@ -184,7 +292,15 @@ function FuentesTab({ programs, sources }: { programs: ProgramRow[]; sources: So
   );
 }
 
-function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRow[] }) {
+function RevisionesTab({
+  programs,
+  runs,
+  siteMaps,
+}: {
+  programs: ProgramRow[];
+  runs: RunRow[];
+  siteMaps: Record<string, SiteMap | null>;
+}) {
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -324,6 +440,7 @@ function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRo
                           ))}
                         </tbody>
                       </table>
+                      {siteMaps[program.id] && <SiteMapReport siteMap={siteMaps[program.id] as SiteMap} />}
                     </td>
                   </tr>
                 )}
@@ -332,6 +449,32 @@ function RevisionesTab({ programs, runs }: { programs: ProgramRow[]; runs: RunRo
           </tbody>
         </table>
       </section>
+    </div>
+  );
+}
+
+function SiteMapReport({ siteMap }: { siteMap: SiteMap }) {
+  return (
+    <div className="mt-3 space-y-2 rounded border border-zinc-200 p-2">
+      <h4 className="font-semibold">Mapa de exploración (sección 9.8)</h4>
+      <p>
+        {siteMap.paginas_visitadas_total} páginas visitadas · {siteMap.paginas_con_beneficios.length} con beneficios ·{" "}
+        {siteMap.pdf_encontrados.length} PDF · {siteMap.descartadas.length} descartadas
+        {siteMap.last_explored_at && ` · última exploración completa: ${new Date(siteMap.last_explored_at).toLocaleString("es-CO")}`}
+        {siteMap.detenida_por && ` · corte parcial por: ${siteMap.detenida_por}`}
+      </p>
+      {siteMap.descartadas.length > 0 && (
+        <details>
+          <summary className="cursor-pointer text-blue-700">Ver descartadas</summary>
+          <ul className="ml-4 list-disc">
+            {siteMap.descartadas.map((d, i) => (
+              <li key={i}>
+                {d.url} — {d.motivo}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }

@@ -1,5 +1,14 @@
 import { requireAdminRole } from "@/lib/admin/guards";
-import { loadMiaCategories, loadMerchantsEnOtros, loadPendingProposals, loadPrograms, loadRuns, loadSources } from "./data";
+import {
+  loadMiaCategories,
+  loadMerchantsEnOtros,
+  loadPendingProposals,
+  loadPrograms,
+  loadRuns,
+  loadSiteMap,
+  loadSources,
+} from "./data";
+import type { SiteMap } from "@/lib/agent/types";
 import VigilantePanel from "./VigilantePanel";
 
 export default async function VigilantePage() {
@@ -14,6 +23,12 @@ export default async function VigilantePage() {
     loadMerchantsEnOtros(),
   ]);
 
+  const programIdsWithSeed = [...new Set(sources.filter((s) => s.explore).map((s) => s.program_id))];
+  const siteMapEntries = await Promise.all(
+    programIdsWithSeed.map(async (programId) => [programId, await loadSiteMap(programId)] as const)
+  );
+  const siteMaps: Record<string, SiteMap | null> = Object.fromEntries(siteMapEntries);
+
   return (
     <div className="p-4">
       <h1 className="mb-4 text-lg font-bold">Agente vigilante</h1>
@@ -24,6 +39,7 @@ export default async function VigilantePage() {
         proposals={proposals}
         categories={categories}
         merchantsEnOtros={merchantsEnOtros}
+        siteMaps={siteMaps}
       />
     </div>
   );

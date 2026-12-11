@@ -1,6 +1,7 @@
 import { supabase } from "../mia/supabaseClient";
 import { findCategoryEquivalence } from "./categories";
 import { extractBenefits, secondOpinionOnLowConfidence } from "./claudeAgentClient";
+import { fetchSeed, handleExplorableSeed } from "./exploration";
 import { sha256Hex } from "./hashing";
 import { computeIdentityKey, findExactIdentityMatch, findFuzzyAbsentMatch, findMerchantByName } from "./matching";
 import { loadBenefactorProfile } from "./profile";
@@ -17,7 +18,7 @@ import {
 const ABSENCES_BEFORE_INACTIVATION_PROPOSAL = 2;
 const POR_VENCER_WINDOW_DAYS = 30;
 
-type RunTotals = {
+export type RunTotals = {
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
@@ -49,17 +50,35 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
   const startedAt = Date.now();
   let anySourceFailed = false;
   const seenIdentityKeys = new Set<string>();
+  // Exploracion (seccion 9): cambios detectados en paginas ya mapeadas, para que el
+  // paso 2 (semillas) pueda revisar sus enlaces sin volver a descargar el contenido.
+  const changedMappedPages = new Map<string, string>(); // sourceId -> cleanedText
 
   try {
-    const { data: sources } = await supabase
+    const { data: allSources } = await supabase
       .from("benefactor_sources")
       .select("*")
       .eq("program_id", programId)
       .eq("is_active", true);
 
+    const sources = (allSources ?? []) as BenefactorSource[];
+    const seeds = sources.filter((s) => s.explore);
+    const nonSeedSources = sources.filter((s) => !s.explore);
+
     const profile = await loadBenefactorProfile(programId);
 
-    for (const source of (sources ?? []) as BenefactorSource[]) {
+    // Reconocimiento de cada semilla primero (sin IA): hace falta saber si respondio
+    // antes de decidir, por cada sub-fuente suya que falle, si eso bloquea las
+    // ausencias de todo el benefactor o solo cuenta como señal puntual (seccion 9.7).
+    const seedFetches = new Map<string, Awaited<ReturnType<typeof fetchSeed>>>();
+    for (const seed of seeds) {
+      const fetched = await fetchSeed(seed);
+      seedFetches.set(seed.id, fetched);
+      if (!fetched.ok) totals.errors.push(`Semilla ${seed.id}: ${fetched.error}`);
+    }
+    const seedIsReachable = (seedId: string) => seedFetches.get(seedId)?.ok === true;
+
+    for (const source of nonSeedSources) {
       if (Date.now() - startedAt > TIME_BUDGET_MS) {
         await finishRun(runId, "detenida_por_tiempo", totals);
         return runId;
@@ -70,7 +89,44 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
       }
 
       const result = await processSource(source, programId, runId, profile, totals, seenIdentityKeys);
-      if (!result.ok) anySourceFailed = true;
+      if (!result.ok) {
+        const isExplorationChild = Boolean(source.parent_source_id);
+        if (!isExplorationChild || !seedIsReachable(source.parent_source_id as string)) {
+          anySourceFailed = true;
+        }
+      }
+      totals.sourcesReviewed += 1;
+      if (result.ok && result.changed && source.parent_source_id && !source.is_pdf && result.cleanedText) {
+        changedMappedPages.set(source.id, result.cleanedText);
+      }
+    }
+
+    for (const seed of seeds) {
+      if (Date.now() - startedAt > TIME_BUDGET_MS) {
+        await finishRun(runId, "detenida_por_tiempo", totals);
+        return runId;
+      }
+      const seedFetch = seedFetches.get(seed.id);
+      if (!seedFetch?.ok) {
+        anySourceFailed = true;
+        continue;
+      }
+      const { timeExceeded } = await handleExplorableSeed(
+        seed,
+        seedFetch,
+        programId,
+        runId,
+        profile,
+        totals,
+        seenIdentityKeys,
+        sources,
+        changedMappedPages,
+        startedAt
+      );
+      if (timeExceeded) {
+        await finishRun(runId, "detenida_por_tiempo", totals);
+        return runId;
+      }
       totals.sourcesReviewed += 1;
     }
 
@@ -117,8 +173,8 @@ async function processSource(
   profile: Awaited<ReturnType<typeof loadBenefactorProfile>>,
   totals: RunTotals,
   seenIdentityKeys: Set<string>
-): Promise<{ ok: boolean }> {
-  const fetched = await fetchBenefactorSource(source);
+): Promise<{ ok: boolean; changed?: boolean; cleanedText?: string | null }> {
+  const fetched = await fetchBenefactorSource(source, { maxPdfMb: source.explore_max_pdf_mb });
 
   if (!fetched.ok) {
     totals.errors.push(`Fuente ${source.id}: ${fetched.error}`);
@@ -156,7 +212,7 @@ async function processSource(
         .eq("last_confirmed_source_id", source.id)
         .eq("status", "activo");
     }
-    return { ok: true };
+    return { ok: true, changed: false };
   }
 
   totals.changesDetected += 1;
@@ -198,26 +254,30 @@ async function processSource(
         .eq("id", draft.matchedExistingBenefitId);
     }
 
-    await supabase.from("agent_proposals").insert({
-      run_id: runId,
-      program_id: programId,
-      proposal_type: draft.proposal.proposalType,
-      benefit_id: draft.proposal.benefitId,
-      merchant_id: draft.proposal.merchantId,
-      proposed_data: draft.proposal.proposedData,
-      previous_data: draft.proposal.previousData,
-      confidence: draft.proposal.confidence,
-      confidence_reason: draft.proposal.confidenceReason,
-      source_snapshot_id: draft.proposal.sourceSnapshotId,
-      status: "pendiente",
-    });
+    await insertProposal(draft.proposal, programId, runId);
     totals.proposalsCreated += 1;
   }
 
-  return { ok: true };
+  return { ok: true, changed: true, cleanedText: fetched.cleanedText };
 }
 
-async function buildProposalDraft(
+export async function insertProposal(proposal: ProposalDraft, programId: string, runId: string): Promise<void> {
+  await supabase.from("agent_proposals").insert({
+    run_id: runId,
+    program_id: programId,
+    proposal_type: proposal.proposalType,
+    benefit_id: proposal.benefitId,
+    merchant_id: proposal.merchantId,
+    proposed_data: proposal.proposedData,
+    previous_data: proposal.previousData,
+    confidence: proposal.confidence,
+    confidence_reason: proposal.confidenceReason,
+    source_snapshot_id: proposal.sourceSnapshotId,
+    status: "pendiente",
+  });
+}
+
+export async function buildProposalDraft(
   extracted: ExtractedBenefit,
   programId: string,
   snapshotId: string,
