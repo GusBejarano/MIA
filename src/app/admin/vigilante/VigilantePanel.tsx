@@ -1,14 +1,24 @@
 "use client";
 
-import { Fragment, useState, useTransition } from "react";
+import { Fragment, useEffect, useState, useTransition } from "react";
+import DetailSheet from "@/components/mia/DetailSheet";
+import BenefitThumbnail from "@/components/mia/BenefitThumbnail";
+import MiniBenefitCard from "@/components/mia/MiniBenefitCard";
+import type { DetailSheetMessage } from "@/lib/mia/uiMessages";
+import type { GlobalManualVersion } from "@/lib/agent/types";
+import { PREVIEW_DIFF_FIELDS, toProposedPreviewMessage } from "./proposalPreview";
 import {
   approveProposalAction,
   approveProposalsBulkAction,
   correctAndApproveProposalAction,
   createBenefactorSourceAction,
   explorarDeNuevoAction,
+  getBenefactorMaturityAction,
+  listGlobalManualVersionsAction,
+  markBenefactorMatureAction,
   rejectProposalAction,
   reclassifyMerchantCategoryAction,
+  revertGlobalManualAction,
   toggleSourceActiveAction,
   triggerManualReviewAction,
   updateExploreSettingsAction,
@@ -22,12 +32,13 @@ import type {
   ProposalRow,
   RunRow,
   SourceRow,
+  UnreconciledBenefitRow,
 } from "./data";
 import type { SiteMap } from "@/lib/agent/types";
 
 type Tab = "fuentes" | "revisiones" | "propuestas" | "categorias";
 
-const EDITABLE_FIELDS = ["title", "category", "conditions", "valid_until", "address", "city"] as const;
+const EDITABLE_FIELDS = ["title", "category", "conditions", "redemptionInstructions", "valid_until", "address", "city"] as const;
 
 const PROPOSAL_TYPE_LABELS: Record<string, string> = {
   nuevo: "Nuevo",
@@ -36,6 +47,23 @@ const PROPOSAL_TYPE_LABELS: Record<string, string> = {
   inactivar: "Inactivar",
   por_vencer: "Por vencer",
 };
+
+/** Sugerencia sin IA (confirmada por el humano que corrige) - DI-TECH-002 v5, seccion 4. */
+function suggestScope(field: string): "global" | "benefactor" {
+  return field === "title" || field === "merchantName" ? "global" : "benefactor";
+}
+
+function computeDiff(proposal: ProposalRow): { field: string; label: string; before: string; after: string }[] {
+  const data = proposal.proposed_data as Record<string, unknown>;
+  const previous = proposal.previous_data as Record<string, unknown> | null;
+  if (!previous) return [];
+  return PREVIEW_DIFF_FIELDS.filter((f) => String(previous[f.previousKey] ?? "") !== String(data[f.proposedKey] ?? "")).map((f) => ({
+    field: f.proposedKey,
+    label: f.label,
+    before: String(previous[f.previousKey] ?? "-"),
+    after: String(data[f.proposedKey] ?? "-"),
+  }));
+}
 
 export default function VigilantePanel({
   programs,
@@ -46,6 +74,9 @@ export default function VigilantePanel({
   merchantsEnOtros,
   siteMaps,
   sourceUrlsBySnapshot,
+  photoByProposal,
+  currentBenefitMessageByProposal,
+  unreconciledBenefits,
 }: {
   programs: ProgramRow[];
   sources: SourceRow[];
@@ -55,6 +86,9 @@ export default function VigilantePanel({
   merchantsEnOtros: MerchantEnOtrosRow[];
   siteMaps: Record<string, SiteMap | null>;
   sourceUrlsBySnapshot: Record<string, string | null>;
+  photoByProposal: Record<string, string | null>;
+  currentBenefitMessageByProposal: Record<string, DetailSheetMessage | null>;
+  unreconciledBenefits: UnreconciledBenefitRow[];
 }) {
   const [tab, setTab] = useState<Tab>("propuestas");
 
@@ -83,7 +117,14 @@ export default function VigilantePanel({
         {tab === "fuentes" && <FuentesTab programs={programs} sources={sources} />}
         {tab === "revisiones" && <RevisionesTab programs={programs} runs={runs} siteMaps={siteMaps} />}
         {tab === "propuestas" && (
-          <PropuestasTab proposals={proposals} programs={programs} sourceUrlsBySnapshot={sourceUrlsBySnapshot} />
+          <PropuestasTab
+            proposals={proposals}
+            programs={programs}
+            sourceUrlsBySnapshot={sourceUrlsBySnapshot}
+            photoByProposal={photoByProposal}
+            currentBenefitMessageByProposal={currentBenefitMessageByProposal}
+            unreconciledBenefits={unreconciledBenefits}
+          />
         )}
         {tab === "categorias" && <CategoriasTab categories={categories} merchants={merchantsEnOtros} />}
       </div>
@@ -343,6 +384,8 @@ function RevisionesTab({
 
   return (
     <div className="space-y-6 text-sm">
+      <GlobalManualSection />
+
       <section className="space-y-2 rounded border border-zinc-200 p-3">
         <h3 className="font-semibold">Probar revisión</h3>
         {error && <p className="rounded bg-red-50 p-2 text-xs text-red-700">{error}</p>}
@@ -454,6 +497,7 @@ function RevisionesTab({
                         </tbody>
                       </table>
                       {siteMaps[program.id] && <SiteMapReport siteMap={siteMaps[program.id] as SiteMap} />}
+                      <BenefactorMaturityPanel programId={program.id} programName={program.name} />
                     </td>
                   </tr>
                 )}
@@ -463,6 +507,102 @@ function RevisionesTab({
         </table>
       </section>
     </div>
+  );
+}
+
+/** DI-TECH-002 v5, seccion 4 - % de aprobadas sin correccion en las ultimas revisiones y el boton "Marcar como maduro" (decision del CEO, nunca automatico). */
+function BenefactorMaturityPanel({ programId, programName }: { programId: string; programName: string }) {
+  const [pending, startTransition] = useTransition();
+  const [data, setData] = useState<{ history: { runId: string; approved: number; corrected: number; pct: number }[]; suggestMature: boolean } | null>(
+    null
+  );
+  const [isMature, setIsMature] = useState(false);
+
+  useEffect(() => {
+    getBenefactorMaturityAction(programId).then(setData);
+  }, [programId]);
+
+  if (!data || data.history.length === 0) return null;
+
+  return (
+    <div className="mt-3 space-y-1 rounded border border-zinc-200 p-2 text-xs">
+      <h4 className="font-semibold">Madurez del benefactor (sección 4)</h4>
+      <ul className="list-inside list-disc">
+        {data.history.map((h) => (
+          <li key={h.runId}>
+            {h.pct.toFixed(0)}% aprobadas sin corrección ({h.approved} de {h.approved + h.corrected})
+          </li>
+        ))}
+      </ul>
+      {data.suggestMature && !isMature && (
+        <button
+          disabled={pending}
+          className="rounded bg-emerald-700 px-2 py-1 text-white disabled:opacity-50"
+          onClick={() =>
+            startTransition(() => {
+              markBenefactorMatureAction(programId, programName).then(() => setIsMature(true));
+            })
+          }
+        >
+          Marcar como maduro (consolida sus lecciones globales en el manual)
+        </button>
+      )}
+      {isMature && <p className="text-emerald-700">Marcado como maduro - lecciones globales consolidadas.</p>}
+    </div>
+  );
+}
+
+/** DI-TECH-002 v5, seccion 4 - historial de versiones del manual global, revertible desde el admin. */
+function GlobalManualSection() {
+  const [pending, startTransition] = useTransition();
+  const [versions, setVersions] = useState<GlobalManualVersion[] | null>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (open && !versions) listGlobalManualVersionsAction().then(setVersions);
+  }, [open, versions]);
+
+  return (
+    <section className="space-y-2 rounded border border-zinc-200 p-3">
+      <button className="font-semibold text-blue-700 underline" onClick={() => setOpen((v) => !v)}>
+        Manual global de Descuentos Inteligentes {open ? "▲" : "▼"}
+      </button>
+      {open && !versions && <p className="text-xs text-zinc-500">Cargando...</p>}
+      {open && versions && (
+        <div className="space-y-2 text-xs">
+          {versions.map((v, i) => (
+            <div key={v.id} className="rounded border border-zinc-200 p-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">
+                  v{v.version} {i === 0 && <span className="text-emerald-700">(vigente)</span>}
+                </span>
+                {i !== 0 && (
+                  <button
+                    disabled={pending}
+                    className="rounded border px-2 py-0.5 disabled:opacity-50"
+                    onClick={() =>
+                      startTransition(() => {
+                        revertGlobalManualAction(v.id).then(() => setVersions(null));
+                      })
+                    }
+                  >
+                    Revertir a esta versión
+                  </button>
+                )}
+              </div>
+              <p className="text-zinc-500">
+                {v.changelog} {v.contributedByProgramName && `· aportado por ${v.contributedByProgramName}`} ·{" "}
+                {new Date(v.createdAt).toLocaleString("es-CO")}
+              </p>
+              <details className="mt-1">
+                <summary className="cursor-pointer text-blue-700">Ver reglas y {v.examples.length} ejemplos</summary>
+                <pre className="mt-1 whitespace-pre-wrap text-zinc-600">{v.rules}</pre>
+              </details>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -496,16 +636,24 @@ function PropuestasTab({
   proposals,
   programs,
   sourceUrlsBySnapshot,
+  photoByProposal,
+  currentBenefitMessageByProposal,
+  unreconciledBenefits,
 }: {
   proposals: ProposalRow[];
   programs: ProgramRow[];
   sourceUrlsBySnapshot: Record<string, string | null>;
+  photoByProposal: Record<string, string | null>;
+  currentBenefitMessageByProposal: Record<string, DetailSheetMessage | null>;
+  unreconciledBenefits: UnreconciledBenefitRow[];
 }) {
-  const [pending, startTransition] = useTransition();
   const [typeFilter, setTypeFilter] = useState("todos");
   const [confidenceFilter, setConfidenceFilter] = useState("todas");
   const [selectedConfirmar, setSelectedConfirmar] = useState<Set<string>>(new Set());
+  const [bulkPending, startBulkTransition] = useTransition();
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [previewShowCurrent, setPreviewShowCurrent] = useState(false);
 
   function programName(id: string): string {
     return programs.find((p) => p.id === id)?.name ?? id;
@@ -519,8 +667,11 @@ function PropuestasTab({
   const filtered = proposals.filter(
     (p) => (typeFilter === "todos" || p.proposal_type === typeFilter) && (confidenceFilter === "todas" || p.confidence === confidenceFilter)
   );
+  const nuevoList = filtered.filter((p) => p.proposal_type === "nuevo");
+  const cambioList = filtered.filter((p) => p.proposal_type === "cambio");
+  const inactivarList = filtered.filter((p) => p.proposal_type === "inactivar");
   const confirmarList = filtered.filter((p) => p.proposal_type === "confirmar");
-  const otherList = filtered.filter((p) => p.proposal_type !== "confirmar");
+  const porVencerList = filtered.filter((p) => p.proposal_type === "por_vencer");
 
   function toggleConfirmar(id: string) {
     setSelectedConfirmar((prev) => {
@@ -534,7 +685,7 @@ function PropuestasTab({
   function approveSelected() {
     setBulkError(null);
     const ids = [...selectedConfirmar];
-    startTransition(() => {
+    startBulkTransition(() => {
       approveProposalsBulkAction(ids)
         .then((results) => {
           const failed = results.filter((r) => !r.ok);
@@ -546,6 +697,18 @@ function PropuestasTab({
         .catch((err) => setBulkError(err instanceof Error ? err.message : "Error desconocido al aprobar en bloque."));
     });
   }
+
+  function openPreview(id: string) {
+    setPreviewShowCurrent(false);
+    setPreviewId(id);
+  }
+
+  const previewProposal = previewId ? proposals.find((p) => p.id === previewId) ?? null : null;
+  const previewCurrentMessage = previewProposal?.benefit_id ? currentBenefitMessageByProposal[previewProposal.benefit_id] ?? null : null;
+  const previewProposedMessage = previewProposal
+    ? toProposedPreviewMessage(previewProposal, programName(previewProposal.program_id), photoByProposal[previewProposal.id] ?? null)
+    : null;
+  const previewDiff = previewProposal ? computeDiff(previewProposal) : [];
 
   return (
     <div className="space-y-4 text-sm">
@@ -572,12 +735,69 @@ function PropuestasTab({
 
       {proposals.length === 0 && <p className="text-zinc-500">No hay propuestas pendientes.</p>}
 
+      {nuevoList.length > 0 && (
+        <section className="space-y-3 rounded border border-zinc-200 p-3">
+          <h3 className="font-semibold">{`Nuevo (${nuevoList.length}) — ningún beneficio de este comercio existe todavía en el catálogo`}</h3>
+          <div className="space-y-2">
+            {nuevoList.map((p) => (
+              <ProposalCard
+                key={p.id}
+                proposal={p}
+                programName={programName(p.program_id)}
+                photoUrl={photoByProposal[p.id] ?? null}
+                currentMessage={p.benefit_id ? currentBenefitMessageByProposal[p.benefit_id] ?? null : null}
+                sourceUrl={sourceUrlsBySnapshot[p.source_snapshot_id] ?? null}
+                onPreview={openPreview}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {cambioList.length > 0 && (
+        <section className="space-y-3 rounded border border-zinc-200 p-3">
+          <h3 className="font-semibold">{`Cambio (${cambioList.length}) — mismo comercio, cambiaron datos respecto al catálogo`}</h3>
+          <div className="space-y-2">
+            {cambioList.map((p) => (
+              <ProposalCard
+                key={p.id}
+                proposal={p}
+                programName={programName(p.program_id)}
+                photoUrl={photoByProposal[p.id] ?? null}
+                currentMessage={p.benefit_id ? currentBenefitMessageByProposal[p.benefit_id] ?? null : null}
+                sourceUrl={sourceUrlsBySnapshot[p.source_snapshot_id] ?? null}
+                onPreview={openPreview}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {inactivarList.length > 0 && (
+        <section className="space-y-3 rounded border border-zinc-200 p-3">
+          <h3 className="font-semibold">{`Inactivar (${inactivarList.length}) — no aparecieron en revisiones repetidas, dejarán de mostrarse`}</h3>
+          <div className="space-y-2">
+            {inactivarList.map((p) => (
+              <ProposalCard
+                key={p.id}
+                proposal={p}
+                programName={programName(p.program_id)}
+                photoUrl={photoByProposal[p.id] ?? null}
+                currentMessage={p.benefit_id ? currentBenefitMessageByProposal[p.benefit_id] ?? null : null}
+                sourceUrl={sourceUrlsBySnapshot[p.source_snapshot_id] ?? null}
+                onPreview={openPreview}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
       {confirmarList.length > 0 && (
         <section className="space-y-2 rounded border border-zinc-200 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-semibold">Confirmar ({confirmarList.length}) — coinciden con el catálogo existente, sin cambios</h3>
             <button
-              disabled={pending || selectedConfirmar.size === 0}
+              disabled={bulkPending || selectedConfirmar.size === 0}
               className="rounded bg-green-700 px-2 py-1 text-xs text-white disabled:opacity-50"
               onClick={approveSelected}
             >
@@ -585,152 +805,256 @@ function PropuestasTab({
             </button>
           </div>
           {bulkError && <p className="rounded bg-red-50 p-2 text-xs text-red-700">{bulkError}</p>}
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="text-zinc-500">
-                <th />
-                <th>Comercio</th>
-                <th>Título</th>
-                <th>Benefactor</th>
-                <th>Confianza</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {confirmarList.map((p) => {
-                const data = p.proposed_data as Record<string, unknown>;
-                const sourceUrl = sourceUrlsBySnapshot[p.source_snapshot_id];
-                return (
-                  <tr key={p.id} className="border-t border-zinc-100">
-                    <td>
-                      <input type="checkbox" checked={selectedConfirmar.has(p.id)} onChange={() => toggleConfirmar(p.id)} />
-                    </td>
-                    <td>{String(data.merchantName ?? "-")}</td>
-                    <td>{String(data.title ?? "-")}</td>
-                    <td>{programName(p.program_id)}</td>
-                    <td>{p.confidence}</td>
-                    <td>
-                      {sourceUrl && (
-                        <a className="text-blue-700 underline" href={sourceUrl} target="_blank" rel="noreferrer">
-                          Ver fuente
-                        </a>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-3">
+            {confirmarList.map((p) => {
+              const data = p.proposed_data as Record<string, unknown>;
+              return (
+                <div key={p.id} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => openPreview(p.id)}
+                    className="flex w-full flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white text-left shadow-sm transition hover:shadow-md"
+                  >
+                    <div className="relative h-24 w-full">
+                      <BenefitThumbnail imageUrl={photoByProposal[p.id] ?? null} title={String(data.title ?? "-")} className="h-full w-full" />
+                    </div>
+                    <div className="px-2 py-1.5">
+                      <div className="line-clamp-2 text-xs font-bold leading-tight text-mia-ink">{String(data.title ?? "-")}</div>
+                    </div>
+                  </button>
+                  <label className="absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded bg-white/90 shadow">
+                    <input type="checkbox" checked={selectedConfirmar.has(p.id)} onChange={() => toggleConfirmar(p.id)} />
+                  </label>
+                </div>
+              );
+            })}
+          </div>
         </section>
       )}
 
-      <div className="space-y-3">
-        {otherList.map((p) => (
-          <ProposalCard key={p.id} proposal={p} programName={programName(p.program_id)} sourceUrl={sourceUrlsBySnapshot[p.source_snapshot_id] ?? null} />
-        ))}
-      </div>
+      {porVencerList.length > 0 && (
+        <section className="space-y-2 rounded border border-zinc-200 p-3">
+          <h3 className="font-semibold">Por vencer ({porVencerList.length})</h3>
+          <div className="space-y-2">
+            {porVencerList.map((p) => (
+              <PorVencerRow key={p.id} proposal={p} programName={programName(p.program_id)} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {unreconciledBenefits.length > 0 && (
+        <section className="space-y-2 rounded border border-amber-200 bg-amber-50 p-3">
+          <h3 className="font-semibold text-amber-900">
+            No encontrado en la fuente ({unreconciledBenefits.length}) — solo revisión, no genera ninguna acción
+          </h3>
+          <p className="text-amber-800">
+            La reconciliación inicial todavía no pudo emparejar estos beneficios con ningún hallazgo. No es una propuesta: no se puede
+            aprobar/rechazar desde aquí. Si de verdad desaparecieron de la fuente, la regla normal de ausencias los propondrá para inactivar
+            más adelante.
+          </p>
+          <ul className="list-inside list-disc">
+            {unreconciledBenefits.map((b) => (
+              <li key={b.id}>
+                {b.title} {b.category && `· ${b.category}`} · {programName(b.program_id)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {previewProposal && previewProposedMessage && (
+        <>
+          <div className="fixed inset-x-0 top-0 z-[60] flex flex-wrap items-center justify-between gap-2 bg-zinc-900 px-4 py-2 text-xs text-white">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold">{PROPOSAL_TYPE_LABELS[previewProposal.proposal_type] ?? previewProposal.proposal_type}</span>
+              {previewCurrentMessage && (
+                <div className="flex gap-1">
+                  <button
+                    className={`rounded px-2 py-0.5 ${!previewShowCurrent ? "bg-white text-zinc-900" : "bg-zinc-700"}`}
+                    onClick={() => setPreviewShowCurrent(false)}
+                  >
+                    Propuesto
+                  </button>
+                  <button
+                    className={`rounded px-2 py-0.5 ${previewShowCurrent ? "bg-white text-zinc-900" : "bg-zinc-700"}`}
+                    onClick={() => setPreviewShowCurrent(true)}
+                  >
+                    Actual
+                  </button>
+                </div>
+              )}
+              {previewProposal.proposal_type === "inactivar" && (
+                <span className="rounded bg-amber-600 px-2 py-0.5">Dejará de mostrarse</span>
+              )}
+            </div>
+            {previewDiff.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {previewDiff.map((d) => (
+                  <span key={d.label} className="rounded border border-red-400 bg-red-950/40 px-1.5 py-0.5">
+                    Cambió: {d.label} {d.before} → {d.after}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <DetailSheet
+            message={previewShowCurrent && previewCurrentMessage ? previewCurrentMessage : previewProposedMessage}
+            onClose={() => setPreviewId(null)}
+          />
+        </>
+      )}
     </div>
   );
 }
 
+/**
+ * Tarjeta real (DI-TECH-002 v5, seccion 5 + correccion DI-TECH-S1.2, 2026-12-11, seccion
+ * 3) para una propuesta: "cambio" muestra Actual/Propuesta lado a lado con el campo que
+ * cambio resaltado en rojo sobre la tarjeta misma (no solo en la lista de abajo); "nuevo"
+ * e "inactivar" muestran una sola tarjeta. Clic en cualquiera abre el detalle completo
+ * (el mismo DetailSheet que ve el beneficiario) via onPreview.
+ */
 function ProposalCard({
   proposal,
   programName,
+  photoUrl,
+  currentMessage,
   sourceUrl,
+  onPreview,
 }: {
   proposal: ProposalRow;
   programName: string;
+  photoUrl: string | null;
+  currentMessage: DetailSheetMessage | null;
   sourceUrl: string | null;
+  onPreview: (id: string) => void;
 }) {
   const [pending, startTransition] = useTransition();
   const [editing, setEditing] = useState(false);
+  const data = proposal.proposed_data as Record<string, unknown>;
+  const previous = proposal.previous_data as Record<string, unknown> | null;
   const [fields, setFields] = useState<Record<string, string>>(() =>
-    Object.fromEntries(EDITABLE_FIELDS.map((f) => [f, String((proposal.proposed_data as Record<string, unknown>)[f] ?? "")]))
+    Object.fromEntries(EDITABLE_FIELDS.map((f) => [f, String(data[f] ?? "")]))
   );
+  const [scopes, setScopes] = useState<Record<string, "global" | "benefactor">>({});
 
   const confidenceColor =
     proposal.confidence === "alto" ? "text-green-700" : proposal.confidence === "medio" ? "text-amber-700" : "text-red-700";
-
-  const data = proposal.proposed_data as Record<string, unknown>;
-  const previous = proposal.previous_data as Record<string, unknown> | null;
-  const changedFields = previous ? EDITABLE_FIELDS.filter((f) => String(previous[f] ?? "") !== String(data[f] ?? "")) : [];
+  const diff = computeDiff(proposal);
+  const diffFields = new Set(diff.map((d) => d.field));
   const canEdit = proposal.proposal_type !== "inactivar" && proposal.proposal_type !== "por_vencer";
+  const title = String(data.title ?? previous?.title ?? "(sin título)");
 
   function handleCorrectAndApprove() {
     const corrections = EDITABLE_FIELDS.filter((f) => fields[f] !== String(data[f] ?? "")).map((f) => ({
       campo: f,
       antes: String(data[f] ?? ""),
       despues: fields[f],
+      scope: scopes[f] ?? suggestScope(f),
     }));
     const correctedData = { ...proposal.proposed_data, ...fields };
     startTransition(() => correctAndApproveProposalAction(proposal.id, correctedData, corrections));
   }
 
+  // previous_data de un "cambio"/"confirmar" trae los campos reales del beneficio (ver
+  // reviewCycle.ts); para "inactivar" solo trae {status:"activo"} - ahi se cae a
+  // currentMessage (getBenefitFull + toPreviewMessage, cargado server-side en data.ts).
+  const previousHasFields = Boolean(previous && previous.title);
+  const actualTitle = previousHasFields ? String(previous!.title) : currentMessage?.title ?? null;
+  const actualConditions = previousHasFields ? ((previous!.conditions as string) ?? null) : currentMessage?.description ?? null;
+  const actualCity = previousHasFields ? ((previous!.city as string) ?? null) : null;
+
+  const proposedCard = (
+    <button type="button" onClick={() => onPreview(proposal.id)} className="w-36 text-left">
+      <MiniBenefitCard
+        title={title}
+        tagText={programName}
+        imageUrl={photoUrl}
+        conditions={(data.conditions as string) ?? null}
+        city={(data.city as string) ?? null}
+        highlight={{ discount: diffFields.has("conditions"), title: diffFields.has("title"), city: diffFields.has("city") }}
+      />
+    </button>
+  );
+
+  const actualCard =
+    actualTitle !== null ? (
+      <button type="button" onClick={() => onPreview(proposal.id)} className="w-36 text-left">
+        <MiniBenefitCard title={actualTitle} tagText={programName} imageUrl={photoUrl} conditions={actualConditions} city={actualCity} />
+      </button>
+    ) : null;
+
   return (
-    <div className="rounded border border-zinc-200 p-3">
+    <div className="space-y-2 rounded border border-zinc-200 p-2 text-xs">
       <div className="flex items-center justify-between">
-        <span className="font-semibold uppercase">{PROPOSAL_TYPE_LABELS[proposal.proposal_type] ?? proposal.proposal_type}</span>
+        <span className="font-semibold">
+          {PROPOSAL_TYPE_LABELS[proposal.proposal_type] ?? proposal.proposal_type} · {title} · {programName}
+        </span>
         <span className={confidenceColor}>Confianza: {proposal.confidence}</span>
       </div>
-      <p className="text-xs text-zinc-500">
-        {programName} · {proposal.confidence_reason}
-      </p>
+      <p className="text-zinc-500">{proposal.confidence_reason}</p>
 
-      {proposal.proposal_type === "inactivar" ? (
-        <div className="mt-2 rounded bg-amber-50 p-2 text-xs text-amber-800">
-          <p className="font-semibold">{String(previous?.title ?? data.title ?? "Este beneficio")}</p>
-          <p>Dejará de mostrarse en MIA.</p>
+      {proposal.proposal_type === "cambio" && actualCard ? (
+        <div className="flex items-center gap-3">
+          <div>
+            <p className="mb-1 text-[10px] font-semibold uppercase text-zinc-400">Actual</p>
+            {actualCard}
+          </div>
+          <span className="text-zinc-400">→</span>
+          <div>
+            <p className="mb-1 text-[10px] font-semibold uppercase text-zinc-400">Propuesta</p>
+            {proposedCard}
+          </div>
         </div>
-      ) : proposal.proposal_type === "por_vencer" ? (
-        <div className="mt-2 rounded bg-blue-50 p-2 text-xs text-blue-800">Vence el {String(data.valid_until ?? "-")}.</div>
       ) : (
-        <div className="mt-2 grid grid-cols-2 gap-4 text-xs">
-          <div>
-            <p className="font-semibold">Actual</p>
-            {previous ? (
-              <div className="space-y-0.5">
-                {EDITABLE_FIELDS.map((f) => (
-                  <p key={f} className={changedFields.includes(f) ? "bg-amber-100" : ""}>
-                    {f}: {String(previous[f] ?? "-")}
-                  </p>
-                ))}
-              </div>
-            ) : (
-              <p className="text-zinc-400">(no existía)</p>
-            )}
-          </div>
-          <div>
-            <p className="font-semibold">
-              Propuesto{changedFields.length > 0 && <span className="text-amber-700"> · Cambió</span>}
+        (proposal.proposal_type === "inactivar" ? actualCard : null) ?? proposedCard
+      )}
+
+      {proposal.proposal_type === "inactivar" && (
+        <p className="rounded bg-amber-50 p-1.5 text-amber-800">Dejará de mostrarse en MIA.</p>
+      )}
+
+      {diff.length > 0 && (
+        <div className="space-y-1">
+          {diff.map((d) => (
+            <p key={d.label} className="rounded border-l-4 border-red-600 bg-red-50 p-1 text-red-800">
+              ⚠ Cambió: {d.label} {d.before} → {d.after}
             </p>
-            {editing ? (
-              <div className="space-y-1">
-                {EDITABLE_FIELDS.map((f) => (
-                  <input
-                    key={f}
-                    className="w-full border p-1"
-                    value={fields[f]}
-                    onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
-                    placeholder={f}
-                  />
-                ))}
-              </div>
-            ) : (
-              <div className="space-y-0.5">
-                {EDITABLE_FIELDS.map((f) => (
-                  <p key={f} className={changedFields.includes(f) ? "bg-amber-100 font-semibold" : ""}>
-                    {f}: {String(data[f] ?? "-")}
-                  </p>
-                ))}
-              </div>
-            )}
-          </div>
+          ))}
         </div>
       )}
 
-      <details className="mt-2 text-xs">
+      <p className="text-zinc-400">Clic en una tarjeta para ver el detalle que ve el beneficiario, con los cambios resaltados.</p>
+
+      {editing && (
+        <div className="mt-2 space-y-1">
+          {EDITABLE_FIELDS.map((f) => (
+            <div key={f} className="flex items-center gap-1">
+              <input
+                className="flex-1 border p-1"
+                value={fields[f]}
+                onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
+                placeholder={f}
+              />
+              {fields[f] !== String(data[f] ?? "") && (
+                <select
+                  className="border text-[10px]"
+                  value={scopes[f] ?? suggestScope(f)}
+                  onChange={(e) => setScopes((prev) => ({ ...prev, [f]: e.target.value as "global" | "benefactor" }))}
+                >
+                  <option value="global">Lección global</option>
+                  <option value="benefactor">Solo este benefactor</option>
+                </select>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <details className="mt-1">
         <summary className="cursor-pointer text-blue-700">Ver datos técnicos</summary>
-        <div className="mt-1 grid grid-cols-2 gap-4">
+        <div className="mt-1 grid grid-cols-2 gap-2">
           <pre className="whitespace-pre-wrap text-zinc-600">{JSON.stringify(proposal.previous_data, null, 1)}</pre>
           <pre className="whitespace-pre-wrap text-zinc-600">{JSON.stringify(proposal.proposed_data, null, 1)}</pre>
         </div>
@@ -738,14 +1062,14 @@ function ProposalCard({
 
       <div className="mt-2 flex flex-wrap gap-2">
         {sourceUrl && (
-          <a className="rounded border px-2 py-1 text-xs text-blue-700 underline" href={sourceUrl} target="_blank" rel="noreferrer">
+          <a className="rounded border px-2 py-1 text-blue-700 underline" href={sourceUrl} target="_blank" rel="noreferrer">
             Ver fuente
           </a>
         )}
         {!editing && (
           <button
             disabled={pending}
-            className="rounded bg-green-700 px-2 py-1 text-xs text-white disabled:opacity-50"
+            className="rounded bg-green-700 px-2 py-1 text-white disabled:opacity-50"
             onClick={() => startTransition(() => approveProposalAction(proposal.id))}
           >
             Aprobar
@@ -753,22 +1077,46 @@ function ProposalCard({
         )}
         {canEdit &&
           (editing ? (
-            <button disabled={pending} className="rounded bg-blue-700 px-2 py-1 text-xs text-white disabled:opacity-50" onClick={handleCorrectAndApprove}>
+            <button disabled={pending} className="rounded bg-blue-700 px-2 py-1 text-white disabled:opacity-50" onClick={handleCorrectAndApprove}>
               Guardar y aprobar
             </button>
           ) : (
-            <button className="rounded border px-2 py-1 text-xs" onClick={() => setEditing(true)}>
+            <button className="rounded border px-2 py-1" onClick={() => setEditing(true)}>
               Corregir
             </button>
           ))}
         <button
           disabled={pending}
-          className="rounded border border-red-300 px-2 py-1 text-xs text-red-700 disabled:opacity-50"
+          className="rounded border border-red-300 px-2 py-1 text-red-700 disabled:opacity-50"
           onClick={() => startTransition(() => rejectProposalAction(proposal.id))}
         >
           Rechazar
         </button>
       </div>
+    </div>
+  );
+}
+
+function PorVencerRow({ proposal, programName }: { proposal: ProposalRow; programName: string }) {
+  const [pending, startTransition] = useTransition();
+  const data = proposal.proposed_data as Record<string, unknown>;
+  return (
+    <div className="rounded border border-blue-200 bg-blue-50 p-2 text-xs text-blue-800">
+      {programName} · Vence el {String(data.valid_until ?? "-")}
+      <button
+        disabled={pending}
+        className="ml-2 rounded bg-green-700 px-2 py-0.5 text-white disabled:opacity-50"
+        onClick={() => startTransition(() => approveProposalAction(proposal.id))}
+      >
+        Aprobar (crear tarea)
+      </button>
+      <button
+        disabled={pending}
+        className="ml-2 rounded border border-red-300 px-2 py-0.5 text-red-700 disabled:opacity-50"
+        onClick={() => startTransition(() => rejectProposalAction(proposal.id))}
+      >
+        Rechazar
+      </button>
     </div>
   );
 }

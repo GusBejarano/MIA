@@ -1,12 +1,15 @@
 import { requireAdminRole } from "@/lib/admin/guards";
 import {
+  loadCurrentBenefitMessages,
   loadMiaCategories,
   loadMerchantsEnOtros,
   loadPendingProposals,
   loadPrograms,
+  loadProposalPhotoMap,
   loadRuns,
   loadSiteMap,
   loadSources,
+  loadUnreconciledBenefits,
   resolveSourceUrlForSnapshot,
 } from "./data";
 import type { SiteMap } from "@/lib/agent/types";
@@ -15,13 +18,14 @@ import VigilantePanel from "./VigilantePanel";
 export default async function VigilantePage() {
   await requireAdminRole();
 
-  const [programs, sources, runs, proposals, categories, merchantsEnOtros] = await Promise.all([
+  const [programs, sources, runs, proposals, categories, merchantsEnOtros, unreconciledBenefits] = await Promise.all([
     loadPrograms(),
     loadSources(),
     loadRuns(),
     loadPendingProposals(),
     loadMiaCategories(),
     loadMerchantsEnOtros(),
+    loadUnreconciledBenefits(),
   ]);
 
   const programIdsWithSeed = [...new Set(sources.filter((s) => s.explore).map((s) => s.program_id))];
@@ -35,6 +39,10 @@ export default async function VigilantePage() {
     snapshotIds.map(async (snapshotId) => [snapshotId, await resolveSourceUrlForSnapshot(snapshotId)] as const)
   );
   const sourceUrlsBySnapshot: Record<string, string | null> = Object.fromEntries(sourceUrlEntries);
+  const [photoByProposal, currentBenefitMessageByProposal] = await Promise.all([
+    loadProposalPhotoMap(proposals),
+    loadCurrentBenefitMessages(proposals),
+  ]);
 
   return (
     <div className="p-4">
@@ -48,6 +56,9 @@ export default async function VigilantePage() {
         merchantsEnOtros={merchantsEnOtros}
         siteMaps={siteMaps}
         sourceUrlsBySnapshot={sourceUrlsBySnapshot}
+        photoByProposal={photoByProposal}
+        currentBenefitMessageByProposal={currentBenefitMessageByProposal}
+        unreconciledBenefits={unreconciledBenefits}
       />
     </div>
   );

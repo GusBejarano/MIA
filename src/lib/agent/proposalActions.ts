@@ -66,25 +66,6 @@ async function resolveMerchantId(programId: string, data: Record<string, unknown
   return created.id as string;
 }
 
-/**
- * Catalogos cargados antes del agente vigilante a veces tienen beneficios "placeholder"
- * sin contenido real (title = nombre del comercio, ej. USB Cali: 94 de 96 activos hoy).
- * Al aprobar un "nuevo" con contenido real para ese mismo comercio, el placeholder viejo
- * se inactiva (nunca se borra) para no dejarlo duplicado en el catalogo.
- */
-async function inactivatePlaceholderDuplicate(merchantId: string, newBenefitId: string): Promise<void> {
-  const { data: merchant } = await supabase.from("merchants").select("name").eq("id", merchantId).maybeSingle();
-  if (!merchant) return;
-
-  await supabase
-    .from("benefits")
-    .update({ status: "inactivo" })
-    .eq("merchant_id", merchantId)
-    .eq("status", "activo")
-    .eq("title", merchant.name)
-    .neq("id", newBenefitId);
-}
-
 async function applyBenefitUpsert(
   proposal: ProposalRow,
   finalData: Record<string, unknown>,
@@ -97,16 +78,32 @@ async function applyBenefitUpsert(
   // comercio duplicado).
   const merchantId = proposal.merchant_id ?? (await resolveMerchantId(proposal.program_id, finalData));
 
+  // Un "cambio"/"confirmar" puede venir de una fuente mas acotada que la que origino el dato
+  // actual (ej. el flyer de un solo comercio no repite categoria/direccion que si tenia la
+  // pagina general) - un campo que la extraccion no trajo (null) NUNCA borra lo que ya habia
+  // en el catalogo (regla "nunca borres informacion", DI-TECH-002 v5 seccion 1). Solo "nuevo"
+  // no tiene fila previa de la cual conservar nada.
+  let existing: Record<string, unknown> | null = null;
+  if (proposal.proposal_type !== "nuevo" && proposal.benefit_id) {
+    const { data } = await supabase
+      .from("benefits")
+      .select("title, category, conditions, redemption_instructions, valid_until, address, city, image_url")
+      .eq("id", proposal.benefit_id)
+      .maybeSingle();
+    existing = data ?? null;
+  }
+
   const payload = {
     source_program_id: proposal.program_id,
     merchant_id: merchantId,
-    title: finalData.title as string,
-    category: (finalData.category as string) ?? "",
-    conditions: (finalData.conditions as string) ?? null,
-    valid_until: (finalData.valid_until as string) ?? null,
-    address: (finalData.address as string) ?? null,
-    city: (finalData.city as string) ?? null,
-    image_url: (finalData.merchantImageUrl as string) ?? undefined,
+    title: (finalData.title as string) ?? (existing?.title as string),
+    category: (finalData.category as string) ?? (existing?.category as string) ?? "",
+    conditions: (finalData.conditions as string) ?? (existing?.conditions as string) ?? null,
+    redemption_instructions: (finalData.redemptionInstructions as string) ?? (existing?.redemption_instructions as string) ?? null,
+    valid_until: (finalData.valid_until as string) ?? (existing?.valid_until as string) ?? null,
+    address: (finalData.address as string) ?? (existing?.address as string) ?? null,
+    city: (finalData.city as string) ?? (existing?.city as string) ?? null,
+    image_url: (finalData.merchantImageUrl as string) ?? (existing?.image_url as string) ?? undefined,
     source_identity_key: (finalData.source_identity_key as string) ?? null,
     verified_at: new Date().toISOString(),
     consecutive_absences: 0,
@@ -117,7 +114,6 @@ async function applyBenefitUpsert(
   if (proposal.proposal_type === "nuevo") {
     const { data: created, error } = await supabase.from("benefits").insert(payload).select("id").single();
     if (error || !created) throw new Error(`No se pudo crear el beneficio: ${error?.message}`);
-    await inactivatePlaceholderDuplicate(merchantId, created.id as string);
     return created.id as string;
   }
 
@@ -132,12 +128,12 @@ export async function approveProposal(proposalId: string, adminUserId: string): 
   await applyProposal(proposal, proposal.proposed_data, "aprobada", adminUserId);
 }
 
-/** corrections: lista de {campo, antes, despues} - lo que el humano cambio respecto a proposed_data. */
+/** corrections: lista de {campo, antes, despues, scope} - lo que el humano cambio respecto a proposed_data, y si la leccion es global o solo de este benefactor (confirmado por el humano, DI-TECH-002 v5 seccion 4). */
 export async function correctAndApproveProposal(
   proposalId: string,
   adminUserId: string,
   correctedData: Record<string, unknown>,
-  corrections: { campo: string; antes: string; despues: string }[]
+  corrections: { campo: string; antes: string; despues: string; scope: "global" | "benefactor" }[]
 ): Promise<void> {
   const proposal = await loadProposal(proposalId);
   await applyProposal(proposal, correctedData, "corregida_y_aprobada", adminUserId);

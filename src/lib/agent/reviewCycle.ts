@@ -2,10 +2,12 @@ import { supabase } from "../mia/supabaseClient";
 import { findCategoryEquivalence } from "./categories";
 import { extractBenefits, secondOpinionOnLowConfidence } from "./claudeAgentClient";
 import { fetchSeed, handleExplorableSeed } from "./exploration";
+import { resolveField } from "./fieldCompare";
+import { loadCurrentGlobalManual } from "./globalManual";
 import { sha256Hex } from "./hashing";
 import { computeIdentityKey, findExactIdentityMatch, findFuzzyAbsentMatch, findMerchantByName } from "./matching";
 import { loadBenefactorProfile } from "./profile";
-import { findReconciliationCandidates, resolveReconciliationMatch } from "./reconciliationMatch";
+import { resolveReconciliationMatch } from "./reconciliationMatch";
 import { fetchBenefactorSource } from "./sourceFetch";
 import {
   COST_CAP_USD,
@@ -13,6 +15,7 @@ import {
   type BenefactorSource,
   type Confidence,
   type ExtractedBenefit,
+  type GlobalManualVersion,
   type ProposalDraft,
   type ProposalType,
 } from "./types";
@@ -72,6 +75,7 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
     const nonSeedSources = sources.filter((s) => !s.explore);
 
     const profile = await loadBenefactorProfile(programId);
+    const globalManual = await loadCurrentGlobalManual();
 
     // Reconciliacion inicial (DI-TECH-002 v4): un benefactor con beneficios activos sin
     // source_identity_key todavia no tiene forma de emparejarse por identidad exacta - su
@@ -109,7 +113,7 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
         return runId;
       }
 
-      const result = await processSource(source, programId, runId, profile, totals, seenIdentityKeys);
+      const result = await processSource(source, programId, runId, globalManual, profile, totals, seenIdentityKeys);
       if (!result.ok) {
         const isExplorationChild = Boolean(source.parent_source_id);
         if (!isExplorationChild || !seedIsReachable(source.parent_source_id as string)) {
@@ -137,6 +141,7 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
         seedFetch,
         programId,
         runId,
+        globalManual,
         profile,
         totals,
         seenIdentityKeys,
@@ -153,9 +158,12 @@ export async function runBenefactorReview(programId: string, triggeredBy: "progr
 
     if (!anySourceFailed) {
       await applyAbsenceRules(programId, seenIdentityKeys, runId);
-      if (totals.reconciliation?.active) {
-        await markReconciliationNotFound(programId, totals.reconciliation.claimedBenefitIds, runId);
-      }
+      // "No encontrado en la fuente" durante la reconciliacion inicial (correccion de
+      // producto DI-TECH-S1.2, 2026-12-11, seccion 1): PROHIBIDO generar una propuesta
+      // "inactivar" aqui - un beneficio no encontrado solo queda disponible para revision
+      // (ver loadUnreconciledBenefits en data.ts, calculado en vivo, nunca persistido como
+      // propuesta). La regla de ausencias normal (applyAbsenceRules, arriba) sigue intacta
+      // para beneficios ya reconciliados.
     }
     await checkPorVencer(programId, runId);
     await supabase.from("programs").update({ last_reviewed_at: new Date().toISOString() }).eq("id", programId);
@@ -194,6 +202,7 @@ async function processSource(
   source: BenefactorSource,
   programId: string,
   runId: string,
+  globalManual: GlobalManualVersion | null,
   profile: Awaited<ReturnType<typeof loadBenefactorProfile>>,
   totals: RunTotals,
   seenIdentityKeys: Set<string>
@@ -254,6 +263,7 @@ async function processSource(
   const extraction = await extractBenefits({
     cleanedText: fetched.cleanedText,
     documentBytes: fetched.documentBytes,
+    globalManual,
     profile,
   });
   totals.inputTokens += extraction.inputTokens;
@@ -328,16 +338,12 @@ async function markOldPendingProposalsAsReemplazada(programId: string): Promise<
   await query;
 }
 
-const RECONCILIATION_COMPARE_FIELDS = ["title", "category", "conditions", "valid_until", "address", "city"] as const;
-
-function normalizeForCompare(value: unknown): string {
-  return String(value ?? "").trim().toLowerCase();
-}
-
 /**
- * Intenta reconciliar un hallazgo contra el catalogo existente (comercio+titulo, pg_trgm +
- * Haiku en lo ambiguo). Devuelve null si no hay ningun emparejamiento razonable - el llamador
- * cae entonces al flujo normal (buildProposalDraft => "nuevo").
+ * Intenta reconciliar un hallazgo contra el catalogo existente, emparejando primero por
+ * COMERCIO (DI-TECH-002 v5, seccion 3): si el comercio ya existe y tiene al menos un
+ * beneficio disponible en este benefactor, nunca sale "nuevo" - se compara contra el
+ * mejor candidato. Devuelve null solo cuando el comercio no existe o ya no le queda
+ * ningun beneficio disponible esta corrida (el llamador cae al flujo normal => "nuevo").
  */
 async function tryReconcile(
   extracted: ExtractedBenefit,
@@ -350,44 +356,54 @@ async function tryReconcile(
   lowConfidenceCostUsd?: number;
   lowConfidenceTokens?: { input: number; output: number };
 } | null> {
-  const candidates = await findReconciliationCandidates(programId, extracted.merchantName, extracted.title);
-  const { matched, costUsd, inputTokens, outputTokens, aiReason } = await resolveReconciliationMatch(
+  const { matched, merchant, costUsd, inputTokens, outputTokens, aiReason } = await resolveReconciliationMatch(
     extracted,
-    candidates,
-    claimedBenefitIds
+    claimedBenefitIds,
+    programId
   );
-  if (!matched) return null;
+  if (!matched || !merchant) return null;
 
   const { data: existing } = await supabase
     .from("benefits")
-    .select("title, category, conditions, valid_until, address, city")
+    .select("title, category, conditions, redemption_instructions, valid_until, address, city")
     .eq("id", matched.id)
     .maybeSingle();
   const previousData = existing ?? null;
+  const prev = (previousData as Record<string, unknown>) ?? {};
+
+  // Resolucion campo a campo (correccion DI-TECH-S1.2, 2026-12-11, seccion 2): un valor
+  // extraido vacio NUNCA reemplaza al existente, y las diferencias de solo formato (tildes,
+  // mayusculas, puntuacion, "Cali" vs "Cali, Colombia", abreviaturas de titulo/razon social)
+  // no cuentan como cambio real - ver fieldCompare.ts. proposed_data guarda el valor
+  // RESUELTO (no el extraido crudo), para que el "cambio" liste solo diferencias reales.
+  const title = resolveField("title", prev.title, extracted.title);
+  const category = resolveField("category", prev.category, extracted.categoryText);
+  const conditions = resolveField("conditions", prev.conditions, extracted.conditions);
+  const redemptionInstructions = resolveField("redemption_instructions", prev.redemption_instructions, extracted.redemptionInstructions);
+  const validUntil = resolveField("valid_until", prev.valid_until, extracted.validUntil);
+  const address = resolveField("address", prev.address, extracted.address);
+  const city = resolveField("city", prev.city, extracted.city);
 
   const proposedData = {
-    title: extracted.title,
+    title: title.value,
     merchantName: extracted.merchantName,
     source_identity_key: computeIdentityKey(extracted.merchantName, extracted.title),
-    category: extracted.categoryText,
-    conditions: extracted.conditions,
-    valid_until: extracted.validUntil,
-    address: extracted.address,
-    city: extracted.city,
+    category: category.value,
+    conditions: conditions.value,
+    redemptionInstructions: redemptionInstructions.value,
+    valid_until: validUntil.value,
+    address: address.value,
+    city: city.value,
     merchantImageUrl: extracted.merchantImageUrl,
   };
 
-  const sameAsBefore =
-    previousData !== null &&
-    RECONCILIATION_COMPARE_FIELDS.every(
-      (f) => normalizeForCompare((previousData as Record<string, unknown>)[f]) === normalizeForCompare(proposedData[f as keyof typeof proposedData])
-    );
-  const proposalType: ProposalType = sameAsBefore ? "confirmar" : "cambio";
+  const anyFieldChanged = [title, category, conditions, redemptionInstructions, validUntil, address, city].some((r) => r.changed);
+  const proposalType: ProposalType = previousData !== null && !anyFieldChanged ? "confirmar" : "cambio";
 
-  // La confianza del EMPAREJAMIENTO ya quedo resuelta (similitud alta o Haiku lo confirmo) -
-  // lo que falta es la confianza del CONTENIDO extraido, igual que en el flujo normal, para
-  // no mostrar "alto" si a la extraccion le faltan campos.
-  const matchExplanation = `Reconciliacion inicial con el catalogo existente: comercio "${matched.merchant_name}" (similitud ${matched.merchant_similarity.toFixed(2)}), titulo "${matched.title}" (similitud ${matched.title_similarity.toFixed(2)}).`;
+  // La confianza del EMPAREJAMIENTO ya quedo resuelta (comercio exacto/difuso, titulo claro
+  // o Haiku lo confirmo) - lo que falta es la confianza del CONTENIDO extraido, igual que en
+  // el flujo normal, para no mostrar "alto" si a la extraccion le faltan campos.
+  const matchExplanation = `Emparejado por comercio "${merchant.name}" (${merchant.exact ? "coincidencia exacta" : "coincidencia difusa"}) con el beneficio existente "${matched.title}" (similitud de titulo ${matched.title_similarity.toFixed(2)}).`;
   const aiExplanation = aiReason ? ` Segunda opinion de Haiku: ${aiReason}.` : "";
   const confidence = scoreConfidence(extracted, proposalType);
   const confidenceReason = `${matchExplanation}${aiExplanation} ${confidenceReasonFor(extracted, proposalType)}`;
@@ -396,7 +412,7 @@ async function tryReconcile(
     proposal: {
       proposalType,
       benefitId: matched.id,
-      merchantId: matched.merchant_id,
+      merchantId: merchant.id,
       proposedData,
       previousData,
       confidence,
@@ -432,51 +448,6 @@ export async function buildOrReconcileProposalDraft(
   return buildProposalDraft(extracted, programId, snapshotId, sourceContext);
 }
 
-/**
- * Grupo (d) de la reconciliacion ("no encontrado en la fuente"): beneficios activos sin
- * source_identity_key que NINGUN hallazgo de esta corrida reclamo. Quedan listos para
- * revision manual (tipo inactivar, reutilizando esa tarjeta) pero NO suman
- * consecutive_absences - la regla de dos ausencias aplica desde la siguiente revision
- * normal, no desde esta primera reconciliacion.
- */
-async function markReconciliationNotFound(programId: string, claimedBenefitIds: Set<string>, runId: string): Promise<void> {
-  const { data: unreconciled } = await supabase
-    .from("benefits")
-    .select("id")
-    .eq("source_program_id", programId)
-    .eq("status", "activo")
-    .is("source_identity_key", null);
-  if (!unreconciled || unreconciled.length === 0) return;
-
-  const latestSnapshotId = await latestSnapshotIdForProgram(programId);
-  if (!latestSnapshotId) return;
-
-  for (const benefit of unreconciled) {
-    if (claimedBenefitIds.has(benefit.id)) continue;
-
-    const { data: alreadyProposed } = await supabase
-      .from("agent_proposals")
-      .select("id")
-      .eq("benefit_id", benefit.id)
-      .eq("status", "pendiente")
-      .maybeSingle();
-    if (alreadyProposed) continue;
-
-    await supabase.from("agent_proposals").insert({
-      run_id: runId,
-      program_id: programId,
-      proposal_type: "inactivar",
-      benefit_id: benefit.id,
-      proposed_data: { status: "inactivo" },
-      previous_data: { status: "activo" },
-      confidence: "medio",
-      confidence_reason: "No encontrado en la reconciliacion inicial con la fuente - no cuenta como ausencia todavia, requiere revision manual.",
-      source_snapshot_id: latestSnapshotId,
-      status: "pendiente",
-    });
-  }
-}
-
 export async function buildProposalDraft(
   extracted: ExtractedBenefit,
   programId: string,
@@ -509,7 +480,7 @@ export async function buildProposalDraft(
   if (matchedBenefitId) {
     const { data: existing } = await supabase
       .from("benefits")
-      .select("title, category, conditions, valid_until, address, city")
+      .select("title, category, conditions, redemption_instructions, valid_until, address, city")
       .eq("id", matchedBenefitId)
       .maybeSingle();
     previousData = existing ?? null;
@@ -521,6 +492,7 @@ export async function buildProposalDraft(
     source_identity_key: identityKey,
     category: extracted.categoryText,
     conditions: extracted.conditions,
+    redemptionInstructions: extracted.redemptionInstructions,
     valid_until: extracted.validUntil,
     address: extracted.address,
     city: extracted.city,

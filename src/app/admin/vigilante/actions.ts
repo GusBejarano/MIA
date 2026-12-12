@@ -5,6 +5,8 @@ import { requireAdminRole } from "@/lib/admin/guards";
 import { supabase } from "@/lib/mia/supabaseClient";
 import { approveProposal, approveProposalsInBulk, correctAndApproveProposal, rejectProposal } from "@/lib/agent/proposalActions";
 import { runBenefactorReview } from "@/lib/agent/reviewCycle";
+import { listGlobalManualVersions, revertGlobalManualTo } from "@/lib/agent/globalManual";
+import { getReviewMaturityHistory, markBenefactorMature, shouldSuggestMature } from "@/lib/agent/maturity";
 
 async function triggerBackgroundWorker(
   programId: string,
@@ -65,10 +67,37 @@ export async function approveProposalsBulkAction(
 export async function correctAndApproveProposalAction(
   proposalId: string,
   correctedData: Record<string, unknown>,
-  corrections: { campo: string; antes: string; despues: string }[]
+  corrections: { campo: string; antes: string; despues: string; scope: "global" | "benefactor" }[]
 ): Promise<void> {
   const admin = await requireAdminRole();
   await correctAndApproveProposal(proposalId, admin.id, correctedData, corrections);
+  revalidatePath("/admin/vigilante");
+}
+
+/** DI-TECH-002 v5, seccion 4 - % de aprobadas sin correccion en las ultimas revisiones, y si ya se puede sugerir "Marcar como maduro". */
+export async function getBenefactorMaturityAction(
+  programId: string
+): Promise<{ history: { runId: string; approved: number; corrected: number; pct: number }[]; suggestMature: boolean }> {
+  await requireAdminRole();
+  const [history, suggestMature] = await Promise.all([getReviewMaturityHistory(programId), shouldSuggestMature(programId)]);
+  return { history, suggestMature };
+}
+
+/** Boton "Marcar como maduro" - decision del CEO, consolida las lecciones globales del benefactor en una nueva version del manual. */
+export async function markBenefactorMatureAction(programId: string, programName: string): Promise<void> {
+  const admin = await requireAdminRole();
+  await markBenefactorMature(programId, programName, admin.id);
+  revalidatePath("/admin/vigilante");
+}
+
+export async function listGlobalManualVersionsAction() {
+  await requireAdminRole();
+  return listGlobalManualVersions();
+}
+
+export async function revertGlobalManualAction(versionId: string): Promise<void> {
+  const admin = await requireAdminRole();
+  await revertGlobalManualTo(versionId, admin.id);
   revalidatePath("/admin/vigilante");
 }
 

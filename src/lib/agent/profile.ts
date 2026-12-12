@@ -1,6 +1,6 @@
 import { supabase } from "../mia/supabaseClient";
 import { resummarizeProfile } from "./claudeAgentClient";
-import { CORRECTION_EXAMPLES_MAX, type BenefactorProfileData, type SiteMap } from "./types";
+import { CORRECTION_EXAMPLES_MAX, type BenefactorProfileData, type CorrectionScope, type SiteMap } from "./types";
 
 const EMPTY_PROFILE: BenefactorProfileData = { extraction_notes: "", known_patterns: {}, correction_examples: [] };
 const RESUMMARIZE_EVERY_N_CORRECTIONS = 5;
@@ -48,13 +48,24 @@ async function currentVersion(programId: string): Promise<number> {
 }
 
 /**
+ * Sugerencia de alcance para una correccion (DI-TECH-002 v5, seccion 4) - el humano que
+ * corrige confirma o cambia esta sugerencia, nunca se aplica sin su confirmacion. Regla
+ * simple sin IA: una correccion de "title" casi siempre es del contrato general (GLOBAL,
+ * ej. "no pongas el texto del descuento como titulo"); el resto suele ser una particularidad
+ * de como ESTE benefactor presenta su informacion.
+ */
+export function suggestCorrectionScope(campo: string): CorrectionScope {
+  return campo === "title" || campo === "merchantName" ? "global" : "benefactor";
+}
+
+/**
  * Guarda una correccion puntual de "Corregir y aprobar" y, cada N correcciones,
  * dispara una sola llamada a Sonnet 5.5 para reescribir extraction_notes
  * (no se le va agregando texto sin control - ver DI-TECH-002 v2 seccion 2.9).
  */
 export async function recordCorrection(
   programId: string,
-  correction: { campo: string; antes: string; despues: string }
+  correction: { campo: string; antes: string; despues: string; scope: CorrectionScope }
 ): Promise<{ costUsd: number }> {
   const current = await loadBenefactorProfile(programId);
   const examples = [...current.correction_examples, correction].slice(-CORRECTION_EXAMPLES_MAX);

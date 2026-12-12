@@ -71,6 +71,7 @@ export type ExtractedBenefit = {
   merchantName: string;
   categoryText: string | null;
   conditions: string | null;
+  redemptionInstructions: string | null;
   validUntil: string | null; // YYYY-MM-DD o null
   address: string | null;
   city: string | null;
@@ -91,15 +92,39 @@ export type ProposalDraft = {
   sourceSnapshotId: string;
 };
 
+export type CorrectionScope = "global" | "benefactor";
+
 export type BenefactorProfileData = {
   extraction_notes: string;
   known_patterns: Record<string, unknown>;
-  correction_examples: { campo: string; antes: string; despues: string }[];
+  correction_examples: { campo: string; antes: string; despues: string; scope: CorrectionScope }[];
   site_map?: SiteMap;
+};
+
+/** DI-TECH-002 v5, seccion 4 - una version completa del manual global (fila de agent_global_manual). */
+export type GlobalManualExample = {
+  merchantName: string;
+  title: string;
+  category: string | null;
+  conditions: string | null;
+  redemptionInstructions: string | null;
+  city: string | null;
+};
+
+export type GlobalManualVersion = {
+  id: string;
+  version: number;
+  rules: string;
+  examples: GlobalManualExample[];
+  contributedByProgramId: string | null;
+  contributedByProgramName: string | null;
+  changelog: string;
+  createdAt: string;
 };
 
 export const EXTRACTION_NOTES_MAX_CHARS = 2000;
 export const CORRECTION_EXAMPLES_MAX = 10;
+export const GLOBAL_MANUAL_EXAMPLES_MAX = 30;
 
 /** Tope de gasto por revision de un benefactor (DI-TECH-002 v2, seccion 6). */
 export const COST_CAP_USD = 0.5;

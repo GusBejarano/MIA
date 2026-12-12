@@ -1,4 +1,4 @@
-# DI-TECH-002 v4 — Diseño del agente vigilante (Entrega 1.2)
+# DI-TECH-002 v5 — Diseño del agente vigilante (Entrega 1.2)
 
 **Fecha:** 2026-12-11
 **Reemplaza:** la sección "Diseño del agente" / Entrega 1.2 de `DI-TECH-S1 v1`, y las versiones v1/v2/v3 de este documento.
@@ -427,7 +427,9 @@ Corrida en `dev` el 2026-12-11 contra los 96 beneficios activos reales de USB Ca
 | `inactivar` ("no encontrado en la fuente") | 95 |
 | **Total** | **210** |
 
-Lectura: de los 96 beneficios activos de hoy, 94 son "placeholder" (`title` = nombre del comercio, sin contenido real — ver hallazgo de la Entrega 1.2 inicial) y el sitio real tiene contenido mucho más rico que esos 94 renglones (páginas con varios beneficios por comercio, ej. 8 tipos de beca distintos de la propia USB Cali) — por diseño, Haiku trata un placeholder sin contenido y un hallazgo con contenido real como beneficios **distintos** (sección 10.2), así que casi todo cayó en `nuevo` en vez de fusionarse por error con el placeholder. Al aprobar cada `nuevo`, el placeholder viejo del mismo comercio se inactiva solo (función ya existente, `inactivatePlaceholderDuplicate`). Los 95 `inactivar` son placeholders que ningún hallazgo de esta corrida reclamó todavía — quedan para revisión manual, sin contar como ausencia.
+> **⚠️ Corrección (v5, DI-TECH-S1.2 corrección v1, 2026-12-11):** la lectura de abajo ("94 son placeholder") es **incorrecta** y queda retractada — validado en vivo contra la fuente: los beneficios de USB Cali **no son placeholders**, tienen contenido real (título = nombre del comercio o del programa, categoría, condiciones, instrucciones de reclamo). El verdadero problema era que la extracción ponía el **texto del descuento** en `title` en vez del nombre del comercio/programa, y el emparejamiento comparaba por título antes que por comercio — con eso roto, casi nada emparejaba aunque el comercio sí existiera. Ver sección 11 (corrección completa) y nunca usar esta conclusión en lógica nueva.
+
+Lectura (incorrecta, ver nota arriba): de los 96 beneficios activos de hoy, 94 son "placeholder" (`title` = nombre del comercio, sin contenido real — ver hallazgo de la Entrega 1.2 inicial) y el sitio real tiene contenido mucho más rico que esos 94 renglones (páginas con varios beneficios por comercio, ej. 8 tipos de beca distintos de la propia USB Cali) — por diseño, Haiku trata un placeholder sin contenido y un hallazgo con contenido real como beneficios **distintos** (sección 10.2), así que casi todo cayó en `nuevo` en vez de fusionarse por error con el placeholder. Al aprobar cada `nuevo`, el placeholder viejo del mismo comercio se inactivaba solo (función `inactivatePlaceholderDuplicate`, **eliminada en v5** — nunca se inactiva nada sin aprobación humana explícita de una propuesta `inactivar`). Los 95 `inactivar` son placeholders que ningún hallazgo de esta corrida reclamó todavía — quedan para revisión manual, sin contar como ausencia.
 
 **Costo de la corrida final limpia (completa, sin cortes):** USD 0.6366 (334 441 tokens de entrada, 75 737 de salida). El benefactor es grande (~107 páginas/PDF) y tuvo que reconciliar todo su contenido por primera vez — no es comparable al costo semanal normal (ese sí vuelve a ser casi gratis, el cache de hash sigue aplicando igual que siempre).
 
@@ -436,7 +438,76 @@ Lectura: de los 96 beneficios activos de hoy, 94 son "placeholder" (`title` = no
 2. Un benefactor grande no reconcilia en una sola corrida (tope de 13 min); sin una marca de "esta corrida ya era de reconciliación", cada reintento volvía a marcar como reemplazadas las propuestas del intento anterior y nunca avanzaba. Se agregó `agent_runs.is_reconciliation` (BD 1.2.3).
 3. El chequeo de "ya se reconcilió esta página" usaba `maybeSingle()`, que falla en silencio cuando una página tiene más de un beneficio (ej. la página de becas) — duplicaba esas páginas en cada reintento. Se corrigió a traer todas las filas.
 
-Las 210 propuestas quedan pendientes de tu revisión en `dev` (pestaña Propuestas).
+Las 210 propuestas quedaron pendientes en `dev` — **las 210 se marcaron `reemplazada` al ejecutar la corrección v5** (nunca borradas), ver sección 11.1.
+
+---
+
+## 11. Corrección de reconciliación, aprendizaje acumulativo y vista previa con tarjetas (addendum v5)
+
+Ejecutado a partir de "Prompt para Claude Code — Entrega 1.2: corrección de reconciliación, aprendizaje acumulativo y vista previa con tarjetas" (DI-TECH-S1.2 corrección v1, 2026-12-11) — ver nota de corrección en 10.7.
+
+### 11.1 Detener y revertir
+
+- `inactivatePlaceholderDuplicate` (función + su llamada en `applyBenefitUpsert`) se eliminó por completo de `proposalActions.ts`. Nada se inactiva ya sin una propuesta `inactivar` aprobada explícitamente por un humano — sin excepciones ni efectos secundarios de aprobar otros tipos.
+- Las 210 propuestas pendientes de USB Cali (de la reconciliación inicial v4) se marcaron `reemplazada` por SQL directo (nunca se borran).
+- Verificado por consulta: los 96 beneficios de USB Cali siguen `status = 'activo'` — ninguna prueba de esta sesión alteró el catálogo real.
+
+### 11.2 Contrato de extracción
+
+`EXTRACTION_INSTRUCTIONS` (`claudeAgentClient.ts`) y `ExtractedBenefit` (`types.ts`) quedan así:
+
+- **`title`**: el nombre con el que el beneficiario reconoce el beneficio — el nombre del comercio (ej. "Sushi Green") o del programa cuando tiene nombre propio (ej. "Estrella Cero"). **Nunca** el texto del descuento.
+- El valor del descuento va **solo** en `conditions`, en texto libre. No existe ni se crea una columna numérica de porcentaje: la insignia "Hasta X%" de la app del beneficiario (`BenefitGrid.tsx`, `NearbyList.tsx`) ya se calcula leyendo el patrón `NN%` directamente de `conditions` vía `extractMaxDiscountPercent` (`src/lib/mia/discovery.ts`) — ese mecanismo no cambia, solo se documenta aquí.
+- **`redemptionInstructions`** (campo nuevo, de extremo a extremo: `ExtractedBenefit` → `proposed_data.redemptionInstructions` → `benefits.redemption_instructions` al aprobar): cómo se reclama el beneficio en la práctica.
+- `categoryText`, `validUntil`, `address`, `city`: sin cambios respecto a v4.
+
+### 11.3 Emparejamiento por comercio primero
+
+Reemplaza el emparejamiento "comercio + título combinado" de 10.2 (la función SQL `find_reconciliation_match` queda sin uso, no se borra). Nuevo flujo (`reconciliationMatch.ts`, `reviewCycle.ts::tryReconcile`):
+
+1. **Resolver el comercio**: exacto (`ILIKE`, igual que siempre) y, si no hay, difuso (`find_merchant_by_trgm`, pg_trgm sobre `merchants.name` completa — comercio compartido entre benefactores).
+2. Si el comercio no existe en el catálogo → `nuevo` (y de paso se crea el comercio, como siempre).
+3. Si existe, `find_benefit_candidates_for_merchant(programId, merchantId, title)` trae **todos** los beneficios activos de ese comercio en este benefactor (sin `source_identity_key`), rankeados por similitud de título contra el hallazgo.
+4. Si no queda ningún candidato disponible esta corrida (otro hallazgo del mismo comercio ya se quedó con todos) → `nuevo`.
+5. Si queda alguno, el comercio **ya coincidió** → nunca `nuevo`: se empareja con el mejor candidato (`confirmar`/`cambio` según si cambió algún campo). Con un solo candidato disponible no hace falta IA. Con varios candidatos y el comercio no exacto o el título ambiguo, Haiku decide cuál de los candidatos del comercio es el hallazgo (`reconciliationTieBreak`, reescrito: ya no asume que un título "placeholder" es distinto — esa premisa quedó retractada, sección 10.7).
+6. "No encontrado en la fuente" (10.3.4) sigue igual — no cuenta ausencia en esta reconciliación.
+
+### 11.4 Aprendizaje acumulativo
+
+- **Manual global** (`agent_global_manual`, BD 1.2.4): versionado, nunca se borra una versión — revertir inserta una versión nueva que copia el contenido de la elegida (`globalManual.ts`). Sembrado en v1 con el contrato de extracción (11.2) + 12 beneficios reales ya aprobados de USB Cali, incluido Sushi Green. Cada extracción (`extractBenefits`) combina la versión vigente del manual global con el perfil propio del benefactor (`buildProfileContext`).
+- **Clasificación de una corrección** (GLOBAL vs. BENEFACTOR): al "Corregir y aprobar", por cada campo corregido se sugiere un alcance (`suggestCorrectionScope` / `suggestScope` en el admin — regla simple sin IA: `title`/`merchantName` sugieren GLOBAL, el resto BENEFACTOR) y el humano que corrige confirma o cambia esa sugerencia antes de guardar. Se guarda junto a la corrección (`correction_examples[].scope`).
+- **Madurez por benefactor**: % de propuestas aprobadas sin corrección se calcula al vuelo desde `agent_proposals`/`agent_runs` (sin tabla propia — `maturity.ts::getReviewMaturityHistory`), por las últimas revisiones con contenido revisado. A partir de dos revisiones consecutivas ≥ 90 % aparece en el admin el botón **"Marcar como maduro"** — decisión exclusiva del CEO (`benefactor_profile.is_mature`/`marked_mature_at`/`marked_mature_by`, BD 1.2.4). Solo entonces se consolidan sus lecciones GLOBALES (Sonnet 5.5, `consolidateGlobalManual`) en una nueva versión del manual, con tope de ejemplos (`GLOBAL_MANUAL_EXAMPLES_MAX = 30`) para que no crezca sin control.
+- Secuencia: USB Cali entrena primero. El siguiente benefactor arranca ya con el manual global vigente (incluido lo que USB Cali aportó); si USB Cali se revisa otra vez después, usa el manual vigente en ese momento (incluido lo que benefactores posteriores hayan aportado) más su propio perfil.
+
+### 11.5 Vista previa con tarjetas
+
+Corrige 10.5 — ahora sí es la tarjeta real, no una imitación:
+
+- **Adaptador** `src/app/admin/vigilante/proposalPreview.ts::toProposedPreviewMessage` convierte `proposed_data` al mismo tipo `DetailSheetMessage` que consume la app del beneficiario (clonado del patrón ya aprobado `previewMessage.ts::toPreviewMessage`, usado en `CatalogExplorer.tsx`/`TaskDetailView.tsx`). La foto sale de `merchants.image_url` y, si no hay, de `benefits.image_url` (`data.ts::loadProposalPhotoMap`).
+- La tarjeta **"actual"** (para comparar en `cambio`/`inactivar`) no se reconstruye desde `previous_data` (en `inactivar` solo guarda `{status:"activo"}`) — se resuelve el beneficio real con `getBenefitFull` y el adaptador ya existente `toPreviewMessage` (`data.ts::loadCurrentBenefitMessages`).
+- **Mismo componente, sin copia ni imitación**: `AdminBenefitGrid` (grilla de tarjetas, ya usado en el preview admin de `CatalogExplorer.tsx`) + `DetailSheet` (el mismo componente de detalle de la app del beneficiario). Por tipo:
+  - `nuevo`: grilla de tarjetas propuestas; clic → `DetailSheet` de la propuesta.
+  - `cambio`: grilla + lista de acciones con las líneas "Cambió: `campo` `antes` → `después`" resaltadas (borde rojo); dentro del detalle, una barra fija permite alternar "Propuesto"/"Actual" sobre el mismo `DetailSheet`, con los mismos "Cambió" visibles en la barra.
+  - `inactivar`: tarjeta actual (vía `getBenefitFull`) con el aviso "Dejará de mostrarse".
+  - `confirmar`: grilla pequeña con casilla de selección y "Aprobar seleccionados".
+- Si falta un campo que la tarjeta necesita (foto, categoría, condiciones), la tarjeta se renderiza igual con una línea "Falta: `campo`" dentro de la descripción.
+- Botones por propuesta: **Ver fuente** · **Aprobar** · **Corregir** (con el selector de alcance global/benefactor por campo corregido) · **Rechazar**. El JSON completo queda plegado bajo "Ver datos técnicos".
+- Filtros por tipo y por confianza, con contadores por grupo — sin cambios respecto a 10.5.
+
+### 11.6 Prueba y entrega
+
+Prueba de 10 beneficios de USB Cali (incl. Sushi Green), sin crear propuestas: los 10 emparejaron por comercio con título idéntico (similitud 1.00) al catálogo existente — costo USD 0.0108. Aprobado por el CEO para correr la reconciliación completa.
+
+Reconciliación completa de USB Cali (8 corridas hasta converger, costo total USD 0.419): resultado inicial **cambio=25, nuevo=30, inactivar=71, confirmar=0** (210 pendientes vs. el resultado roto anterior de la v5 original) — comparado contra 0 confirmar/1 cambio/114 nuevo/95 inactivar de antes de esta corrección.
+
+### 11.7 Corrección DI-TECH-S1.2 (2026-12-11): sin inactivar en reconciliación, confirmar funcional, tarjetas obligatorias
+
+El resultado de 11.6 seguía incumpliendo reglas del producto. Corrección aplicada en la misma sesión:
+
+- **Inactivar prohibido en la reconciliación inicial**: `markReconciliationNotFound` (que generaba una propuesta "inactivar" por cada beneficio no encontrado) se eliminó por completo. Las 71 propuestas "inactivar" que ya había generado se marcaron `reemplazada` (nunca se borran). Un beneficio no encontrado ahora solo aparece en una lista informativa, calculada en vivo (`loadUnreconciledBenefits`, `data.ts`) — **nunca se persiste como propuesta** y no tiene ninguna acción posible desde ahí. Si de verdad desaparece de la fuente, es la regla normal de ausencias (`applyAbsenceRules`, dos revisiones consecutivas sin encontrarlo) la que eventualmente propone inactivarlo, exactamente igual que para cualquier otro benefactor ya reconciliado.
+- **Reglas de comparación para que "confirmar" funcione** (`src/lib/agent/fieldCompare.ts`, usado por `tryReconcile` en `reviewCycle.ts`): un campo propuesto vacío/null nunca reemplaza al existente (antes `category`/`address` en null se mostraban como "cambio" contra un valor real existente); diferencias de solo formato (tildes, mayúsculas, puntuación, "Cali" vs. "Cali, Colombia", "#5-56" vs. "Nº 5-56") se normalizan antes de comparar `address`/`city`; el título tolera reformulaciones/acortamientos del mismo comercio (se le quitan sufijos legales como S.A.S./Ltda. y se compara por contención de palabras) — el título existente siempre se conserva salvo un cambio real de nombre. `conditions`/`redemption_instructions` **no** usan contención de substring (un texto más largo casi siempre trae información real nueva, no solo relleno de formato) — ahí solo se suprime la diferencia si es puramente de formato.
+- Recalculadas las 25 propuestas "cambio" existentes con las reglas nuevas (sin volver a llamar a la IA, con `scripts/recompute-cambio-proposals.ts`): 2 pasaron a "confirmar" (Sushi Green, Chacalacas — en la primera pasada una regla de substring demasiado amplia los había colapsado por error contra "confirmar" perdiendo contenido real nuevo del PDF; corregido con `scripts/fix-recompute-regression.ts` antes de reportar, quedaron en "cambio" con la diferencia real de `conditions`). Resultado final tras la corrección: **cambio=25 (ninguno con falsos positivos de categoría/dirección), nuevo=30, inactivar=0 (nunca se genera aquí), confirmar=0 pendientes** (los 2 recalculados resultaron con diferencia real, no con cero diferencias) — 71 beneficios quedan en la lista informativa "No encontrado en la fuente".
+- **Tarjetas reales obligatorias**: la bandeja de "cambio" ahora muestra Actual/Propuesta lado a lado con un componente compartido nuevo (`src/components/mia/MiniBenefitCard.tsx`, reusa `BenefitThumbnail` real) y resalta en rojo el elemento que cambió (ej. el badge "Hasta X%", derivado de `conditions` con la misma heurística de toda la app) directamente sobre la tarjeta, además de la lista de texto "Cambió: `campo` `antes` → `después`" debajo. Clic en cualquier tarjeta abre el detalle completo real (`DetailSheet.tsx`, el mismo que usa el beneficiario) vía el adaptador ya existente. Ver razonamiento completo (por qué no se reusa literalmente `BenefitCarousel.tsx`/`CardCarouselMessage` y qué se construyó en su lugar) en el reporte de esta sesión.
 
 ---
 

@@ -4,7 +4,14 @@ import { sha256Hex } from "./hashing";
 import { loadSiteMap, saveSiteMap } from "./profile";
 import { extractSameDomainLinks, fetchPaginaPublica } from "./sourceFetch";
 import { buildOrReconcileProposalDraft, insertProposal, type RunTotals } from "./reviewCycle";
-import { TIME_BUDGET_MS, type BenefactorProfileData, type BenefactorSource, type FetchedSource, type SiteMap } from "./types";
+import {
+  TIME_BUDGET_MS,
+  type BenefactorProfileData,
+  type BenefactorSource,
+  type FetchedSource,
+  type GlobalManualVersion,
+  type SiteMap,
+} from "./types";
 
 const FULL_EXPLORE_THRESHOLD_MS = { semanal: 7 * 24 * 60 * 60 * 1000, mensual: 30 * 24 * 60 * 60 * 1000 };
 
@@ -54,6 +61,7 @@ async function visitAndRegister(
   seed: BenefactorSource,
   programId: string,
   runId: string,
+  globalManual: GlobalManualVersion | null,
   profile: BenefactorProfileData,
   totals: RunTotals,
   exploreBudget: { costUsd: number },
@@ -109,8 +117,8 @@ async function visitAndRegister(
         }
 
         const extraction = existing.is_pdf
-          ? await extractBenefits({ cleanedText: null, documentBytes: fetched.documentBytes, profile })
-          : await extractBenefits({ cleanedText: fetched.cleanedText, documentBytes: null, profile });
+          ? await extractBenefits({ cleanedText: null, documentBytes: fetched.documentBytes, globalManual, profile })
+          : await extractBenefits({ cleanedText: fetched.cleanedText, documentBytes: null, globalManual, profile });
         totals.inputTokens += extraction.inputTokens;
         totals.outputTokens += extraction.outputTokens;
         totals.costUsd += extraction.costUsd;
@@ -124,7 +132,7 @@ async function visitAndRegister(
   const isPdf = fetched.documentBytes !== null;
 
   if (isPdf) {
-    const extraction = await extractBenefits({ cleanedText: null, documentBytes: fetched.documentBytes, profile });
+    const extraction = await extractBenefits({ cleanedText: null, documentBytes: fetched.documentBytes, globalManual, profile });
     totals.inputTokens += extraction.inputTokens;
     totals.outputTokens += extraction.outputTokens;
     totals.costUsd += extraction.costUsd;
@@ -155,7 +163,7 @@ async function visitAndRegister(
   }
 
   // tiene_beneficios
-  const extraction = await extractBenefits({ cleanedText: fetched.cleanedText, documentBytes: null, profile });
+  const extraction = await extractBenefits({ cleanedText: fetched.cleanedText, documentBytes: null, globalManual, profile });
   totals.inputTokens += extraction.inputTokens;
   totals.outputTokens += extraction.outputTokens;
   totals.costUsd += extraction.costUsd;
@@ -260,6 +268,7 @@ async function exploreFull(
   seedFetch: Extract<FetchedSource, { ok: true }>,
   programId: string,
   runId: string,
+  globalManual: GlobalManualVersion | null,
   profile: BenefactorProfileData,
   totals: RunTotals,
   seenIdentityKeys: Set<string>,
@@ -295,7 +304,7 @@ async function exploreFull(
     siteMap.paginas_visitadas_total += 1;
 
     const prefetched = next.url === seed.url ? seedFetch : undefined;
-    const outcome = await visitAndRegister(next.url, next.via, seed, programId, runId, profile, totals, exploreBudget, prefetched);
+    const outcome = await visitAndRegister(next.url, next.via, seed, programId, runId, globalManual, profile, totals, exploreBudget, prefetched);
 
     if (outcome.kind === "error") {
       siteMap.descartadas.push({ url: next.url, motivo: outcome.motivo });
@@ -348,6 +357,7 @@ async function exploreIncremental(
   seed: BenefactorSource,
   programId: string,
   runId: string,
+  globalManual: GlobalManualVersion | null,
   profile: BenefactorProfileData,
   totals: RunTotals,
   seenIdentityKeys: Set<string>,
@@ -381,7 +391,7 @@ async function exploreIncremental(
       if (exploreBudget.costUsd >= seed.explore_cost_cap_usd) break;
       const alreadyKnown = knownChildren.some((c) => c.url === link.url);
       if (alreadyKnown) continue;
-      await visitAndRegister(link.url, changedPage.url as string, seed, programId, runId, profile, totals, exploreBudget);
+      await visitAndRegister(link.url, changedPage.url as string, seed, programId, runId, globalManual, profile, totals, exploreBudget);
     }
   }
 }
@@ -391,6 +401,7 @@ export async function handleExplorableSeed(
   seedFetch: Extract<FetchedSource, { ok: true }>,
   programId: string,
   runId: string,
+  globalManual: GlobalManualVersion | null,
   profile: BenefactorProfileData,
   totals: RunTotals,
   seenIdentityKeys: Set<string>,
@@ -409,8 +420,8 @@ export async function handleExplorableSeed(
   const reconciliationNeedsFullPass = Boolean(totals.reconciliation?.active);
 
   if (dueForFull || !siteMap || reconciliationNeedsFullPass) {
-    return exploreFull(seed, seedFetch, programId, runId, profile, totals, seenIdentityKeys, allSources, startedAt);
+    return exploreFull(seed, seedFetch, programId, runId, globalManual, profile, totals, seenIdentityKeys, allSources, startedAt);
   }
-  await exploreIncremental(seed, programId, runId, profile, totals, seenIdentityKeys, allSources, changedMappedPages, startedAt);
+  await exploreIncremental(seed, programId, runId, globalManual, profile, totals, seenIdentityKeys, allSources, changedMappedPages, startedAt);
   return { timeExceeded: false };
 }
